@@ -43,7 +43,7 @@ jobs:
           hack/publish_central_gpg_key.sh central-signing-key.asc
 
       - name: Upload the public key as an artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: central-signing-key
           if-no-files-found: error
