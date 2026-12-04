@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import pathlib
 import tempfile
@@ -38,6 +40,7 @@ from kcl_lib import (
     with_error_format,
     with_external_pkgs,
     with_k_filenames,
+    with_logger,
     with_options,
     with_output_format,
     with_overrides,
@@ -167,6 +170,104 @@ def test_kclresult_get(tmp_k):
     assert first.get("x.name", str) == "alice"
     # Missing keys return None.
     assert first.get("x.absent") is None
+
+
+# ---------------------------------------------------------------------------
+# run() result handling: err_message, with_logger, multi-document streams
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "code, message",
+    [
+        ('assert False, "boom"\n', "boom"),
+        (
+            "schema A:\n    x: int\n    check:\n        x > 1\n\na = A {x = 0}\n",
+            "Check failed",
+        ),
+    ],
+)
+def test_run_reports_err_message(tmp_path, code, message):
+    """Failures the runtime reports in ``err_message`` surface as errors.
+
+    Failed ``check`` blocks and ``assert`` statements do not make the
+    native call raise; they come back in ``ExecProgramResult.err_message``.
+    """
+    path = tmp_path / "main.k"
+    path.write_text(code, encoding="utf-8")
+    results, err = run(str(path))
+    assert err is not None
+    assert message in str(err)
+    assert len(results) == 0
+    with pytest.raises(Exception, match=message):
+        must_run(str(path))
+
+
+def test_with_logger_receives_log_message(tmp_path):
+    """``with_logger`` is handed the output of KCL ``print()`` calls."""
+    path = tmp_path / "main.k"
+    path.write_text('print("hello")\na = 1\n', encoding="utf-8")
+    sink = io.StringIO()
+    results, err = run(str(path), with_logger(sink))
+    assert err is None
+    assert results.to_dict() == {"a": 1}
+    assert sink.getvalue() == "hello\n"
+
+
+def test_with_logger_receives_log_message_of_failed_run(tmp_path):
+    """Log output printed before a failure still reaches the logger."""
+    path = tmp_path / "main.k"
+    path.write_text('print("before")\nassert False, "boom"\n', encoding="utf-8")
+    sink = io.StringIO()
+    _, err = run(str(path), with_logger(sink))
+    assert err is not None
+    assert sink.getvalue() == "before\n"
+
+
+def test_with_logger_write_error_is_returned(tmp_path):
+    """A logger that fails to write turns into the run's error."""
+
+    class BrokenSink:
+        def write(self, _text):
+            raise OSError("sink closed")
+
+    path = tmp_path / "main.k"
+    path.write_text('print("hello")\na = 1\n', encoding="utf-8")
+    results, err = run(str(path), with_logger(BrokenSink()))
+    assert isinstance(err, OSError)
+    assert len(results) == 0
+
+
+@pytest.mark.parametrize("output_format", [None, "json"])
+def test_run_splits_multi_document_stream(tmp_path, output_format):
+    """Each document of a stream gets its own value and JSON rendering."""
+    path = tmp_path / "main.k"
+    path.write_text(
+        "import manifests\n\n"
+        'manifests.yaml_stream([{"name": "first"}, {"name": "second"}])\n',
+        encoding="utf-8",
+    )
+    opts = [with_output_format(output_format)] if output_format else []
+    results, err = run(str(path), *opts)
+    assert err is None
+    expected = [{"name": "first"}, {"name": "second"}]
+    assert [r.to_dict() for r in results] == expected
+    assert [json.loads(r.json_string()) for r in results] == expected
+
+
+def test_run_mixed_stream_does_not_misalign_documents(tmp_path):
+    """The JSON stream leaves out non-mapping documents, so it is not
+    paired with the YAML documents by position."""
+    path = tmp_path / "main.k"
+    path.write_text(
+        'import manifests\n\nmanifests.yaml_stream([[1, 2], {"a": 1}])\n',
+        encoding="utf-8",
+    )
+    results, err = run(str(path))
+    assert err is None
+    assert [r.yaml_string() for r in results] == ["- 1\n- 2", "a: 1"]
+    assert "a" not in results[0]
+    assert results[1].to_dict() == {"a": 1}
 
 
 def test_list_dep_files():
