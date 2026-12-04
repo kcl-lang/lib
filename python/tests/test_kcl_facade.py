@@ -35,13 +35,20 @@ from kcl_lib import (
     test as kcl_test,
     validate,
     validate_code,
+    with_debug,
     with_error_format,
+    with_external_pkg_name_and_path,
     with_external_pkgs,
+    with_fast_eval,
     with_k_filenames,
     with_options,
     with_output_format,
     with_overrides,
+    with_print_overrides_ast,
     with_settings,
+    with_sourcemap_output,
+    with_strict_range_check,
+    with_verbose,
     with_work_dir,
 )
 from kcl_lib.api.spec_pb2 import (
@@ -542,6 +549,144 @@ def test_with_error_format_run_through(tmp_path):
     bad.write_text("a = = =\n", encoding="utf-8")
     _, err = run(str(bad), with_error_format("short"))
     assert err is not None
+
+
+# ---------------------------------------------------------------------------
+# with_strict_range_check / with_fast_eval / with_verbose / with_debug /
+# with_print_overrides_ast / with_sourcemap_output /
+# with_external_pkg_name_and_path
+# ---------------------------------------------------------------------------
+
+
+def test_run_flag_options_populate_proto_fields():
+    """Each option lands in its ``ExecProgramArgs`` field; unset stays unset."""
+    opts = ExecProgramOptions(k_filename_list=["/tmp/x.k"])
+    for opt in (
+        with_strict_range_check(True),
+        with_fast_eval(True),
+        with_print_overrides_ast(True),
+        with_verbose(2),
+        with_debug(True),
+        with_sourcemap_output("out.map"),
+    ):
+        opt(opts)
+    args, _ = _to_args(opts)
+    assert args.strict_range_check is True
+    assert args.fast_eval is True
+    assert args.print_override_ast is True
+    assert args.verbose == 2
+    assert args.debug == 1
+    assert args.HasField("sourcemap_output")
+    assert args.sourcemap_output == "out.map"
+
+    args, _ = _to_args(ExecProgramOptions(k_filename_list=["/tmp/x.k"]))
+    assert args.strict_range_check is False
+    assert args.fast_eval is False
+    assert args.print_override_ast is False
+    assert args.verbose == 0
+    assert args.debug == 0
+    assert not args.HasField("sourcemap_output")
+
+
+def test_run_flag_options_override_settings_file(tmp_path):
+    """Explicit options win over the ``kcl.yaml`` values, even when falsy."""
+    pytest.importorskip("yaml")
+    kcl_yaml = tmp_path / "kcl.yaml"
+    kcl_yaml.write_text(
+        "kcl_cli_configs:\n"
+        "  strict_range_check: true\n"
+        "  verbose: 2\n"
+        "  debug: true\n",
+        encoding="utf-8",
+    )
+    opts = ExecProgramOptions(
+        k_filename_list=[str(tmp_path / "x.k")], settings_file=str(kcl_yaml)
+    )
+    args, _ = _to_args(opts)
+    assert (args.strict_range_check, args.verbose, args.debug) == (True, 2, 1)
+
+    for opt in (with_strict_range_check(False), with_verbose(0), with_debug(0)):
+        opt(opts)
+    args, _ = _to_args(opts)
+    assert (args.strict_range_check, args.verbose, args.debug) == (False, 0, 0)
+
+
+def test_with_strict_range_check_rejects_32_bit_overflow(tmp_path):
+    """Without the flag the value is 64-bit; with it the run fails."""
+    path = tmp_path / "overflow.k"
+    path.write_text("a = 2147483647 + 1\n", encoding="utf-8")
+    results, err = run(str(path))
+    assert err is None
+    assert results.to_dict() == {"a": 2147483648}
+
+    # The runtime reports the overflow in ``err_message`` and emits no
+    # document.
+    results, _ = run(str(path), with_strict_range_check(True))
+    assert len(results) == 0
+
+
+def test_with_fast_eval_run_through(tmp_path):
+    """The fast evaluation mode produces the same result."""
+    path = tmp_path / "main.k"
+    path.write_text("a = 1\nb = [a, a + 1]\n", encoding="utf-8")
+    results, err = run(str(path), with_fast_eval(True))
+    assert err is None
+    assert results.to_dict() == {"a": 1, "b": [1, 2]}
+
+
+def test_with_print_overrides_ast_rewrites_source(tmp_path):
+    """Overrides only touch the file when ``print_override_ast`` is set."""
+    path = tmp_path / "main.k"
+    source = 'schema A:\n    name: str\n\na = A {name = "x"}\n'
+    path.write_text(source, encoding="utf-8")
+
+    results, err = run(str(path), with_overrides(['a.name="y"']))
+    assert err is None
+    assert results.to_dict() == {"a": {"name": "y"}}
+    assert path.read_text(encoding="utf-8") == source
+
+    results, err = run(
+        str(path), with_overrides(['a.name="y"']), with_print_overrides_ast(True)
+    )
+    assert err is None
+    assert results.to_dict() == {"a": {"name": "y"}}
+    assert 'a = A {name = "y"}' in path.read_text(encoding="utf-8")
+
+
+def test_with_sourcemap_output_exposes_sourcemap(tmp_path):
+    """``get_sourcemap`` returns the runtime's Source Map v3 document."""
+    import json
+
+    path = tmp_path / "main.k"
+    path.write_text("a = 1\nb = {c = 2}\n", encoding="utf-8")
+    results, err = run(str(path))
+    assert err is None
+    assert results.get_sourcemap() == ""
+
+    map_path = str(tmp_path / "main.k.map")
+    results, err = run(str(path), with_sourcemap_output(map_path))
+    assert err is None
+    assert results.to_dict() == {"a": 1, "b": {"c": 2}}
+    sourcemap = json.loads(results.get_sourcemap())
+    assert sourcemap["version"] == 3
+    assert sourcemap["file"] == map_path
+    assert any(source.endswith("main.k") for source in sourcemap["sources"])
+    assert sourcemap["mappings"]
+
+
+def test_with_external_pkg_name_and_path_resolves_imports():
+    """Repeated name/path options accumulate like ``-E a=... -E b=...``."""
+    root = pathlib.Path("./tests/test_data/get_schema_ty").resolve()
+    results, err = run(
+        str(root / "aaa" / "main.k"),
+        with_external_pkg_name_and_path("bbb", str(root / "bbb")),
+        with_external_pkg_name_and_path("ccc", str(root / "ccc")),
+    )
+    assert err is None
+    assert results.to_dict() == {
+        "a": {"name": "b instance in a"},
+        "a_c": {"name": "c instance in a"},
+    }
 
 
 # ---------------------------------------------------------------------------
