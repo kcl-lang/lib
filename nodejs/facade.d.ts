@@ -70,7 +70,11 @@ export interface KclOptions {
 
 /** One evaluated configuration document. */
 export class KclResult {
-  /** The parsed document value (plain object / array / scalar), or `undefined` when the run was YAML-only. */
+  /**
+   * The parsed document value (plain object / array / scalar), or `undefined` when the runtime
+   * emitted no JSON for this document: a YAML-only run, or a list, scalar or None document of a
+   * multi-document `manifests.yaml_stream` (the runtime's JSON stream only carries the mappings).
+   */
   readonly value?: unknown
   /** The YAML rendering of this document as emitted by the runtime ("" when the run was JSON-only). */
   readonly yamlString: string
