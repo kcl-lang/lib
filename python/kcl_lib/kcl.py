@@ -186,9 +186,8 @@ class ExecProgramOptions:
     # expose ``settings_file``; stored for future use and exposed via
     # :func:`load_settings_files`.
     settings_file: Optional[str] = None
-    # File-like sink for log messages. We only store it because the
-    # Go API takes one; there is currently no plumbing in Python to
-    # forward runtime logs to it.
+    # File-like sink (anything with a ``write(str)`` method) that receives
+    # the runtime's ``log_message`` output, e.g. what ``print()`` emitted.
     logger: Any = None
     # Integer handle for the plugin agent pointer.
     plugin_agent: Optional[int] = None
@@ -591,7 +590,14 @@ class _Logger(Option):
 
 
 def with_logger(logger: Any) -> Option:
-    """Attach a logger (Python file-like object)."""
+    """Forward the runtime's log output to ``logger``.
+
+    ``logger`` is any file-like object with a ``write(str)`` method (e.g.
+    ``sys.stdout`` or an :class:`io.StringIO`). After each run the
+    runtime's ``log_message`` — the output of KCL ``print()`` calls — is
+    written to it, also when the run fails (mirrors kcl-go's
+    ``WithLogger``).
+    """
     return _Logger(logger)
 
 
@@ -757,14 +763,17 @@ class KCLResult:
         self._dict_cache: Optional[dict] = None
 
     def yaml_string(self) -> str:
-        """Return the raw YAML string emitted by the runtime."""
+        """Return this document's YAML as emitted by the runtime.
+
+        Empty when the run only produced JSON (``with_output_format("json")``).
+        """
         return self.raw.yaml_result
 
     def json_string(self) -> str:
-        """Return the JSON representation of the first document.
+        """Return the JSON representation of this document.
 
-        Prefers the runtime-emitted ``json_result`` when present (the Go
-        SDK relies on it too) and falls back to converting ``yaml_result``
+        Prefers the document's line of the runtime-emitted ``json_result``
+        stream when present and falls back to converting ``yaml_result``
         via :func:`json.dumps`.
         """
         if self.raw.json_result:
@@ -905,55 +914,79 @@ def _coerce(value: Any, target: Any) -> Any:
 
 
 def _exec(
-    args: ExecProgramArgs, plugin_agent: int, output_format: str
+    args: ExecProgramArgs, plugin_agent: int, output_format: str, logger: Any = None
 ) -> Tuple[KCLResultList, Optional[Exception]]:
     """Call :meth:`API.exec_program` and package the response.
 
     Returns ``(KCLResultList, None)`` on success or
     ``(empty_KCLResultList, exception)`` on failure — mirroring kcl-go's
     ``Run`` signature.
+
+    Like kcl-go's ``ExecResultToKCLResult``, the runtime's ``log_message``
+    is written to ``logger`` first (so ``print()`` output survives a failed
+    run), then a non-empty ``err_message`` is reported as the error. The
+    runtime returns evaluation failures — failed ``check`` blocks,
+    ``assert``, integer overflow under ``strict_range_check``, plugin
+    errors — in ``err_message`` instead of raising.
     """
     api = API(plugin_agent=plugin_agent)
     try:
         resp = api.exec_program(args)
     except Exception as err:  # propagate as the second tuple item
         return KCLResultList([], raw=None), err
+    if logger is not None and resp.log_message:
+        try:
+            logger.write(resp.log_message)
+        except Exception as err:
+            return KCLResultList([], raw=resp), err
+    if resp.err_message:
+        return KCLResultList([], raw=resp), Exception(resp.err_message)
     return _wrap_response(resp, output_format=output_format), None
 
 
 def _wrap_response(resp: ExecProgramResult, output_format: str) -> KCLResultList:
-    """Turn a single ``ExecProgramResult`` into a list of :class:`KCLResult`."""
-    if not getattr(resp, "yaml_result", "") and not getattr(resp, "json_result", ""):
-        return KCLResultList([], raw=resp)
-    documents: List[str]
-    if output_format == "json" and resp.json_result:
-        documents = [resp.json_result]
-    elif resp.yaml_result:
-        documents = [d for d in resp.yaml_result.split("\n---\n") if d.strip()]
+    """Turn a single ``ExecProgramResult`` into a list of :class:`KCLResult`.
+
+    A multi-document run (``manifests.yaml_stream``) emits its YAML
+    documents separated by ``---`` and a JSON stream holding one compact
+    value per line. Each :class:`KCLResult` gets its own YAML document and,
+    when it can be matched, its own JSON line. The JSON stream only carries
+    the mapping documents — lists and scalars in a stream are left out — so
+    the two are paired by position only when their lengths agree; otherwise
+    every document is decoded from its YAML.
+    """
+    yaml_docs = [d for d in resp.yaml_result.split("\n---\n") if d.strip()]
+    json_docs = [line for line in resp.json_result.split("\n") if line.strip()]
+    pairs: List[Tuple[str, str]]
+    if not yaml_docs:
+        # JSON-only run (``with_output_format("json")``).
+        pairs = [("", doc) for doc in json_docs]
+    elif len(json_docs) == len(yaml_docs):
+        pairs = list(zip(yaml_docs, json_docs))
     else:
-        documents = []
-    results = []
-    for doc in documents:
-        sub = ExecProgramResult()
-        if resp.json_result:
-            sub.json_result = resp.json_result
-        sub.yaml_result = doc
-        results.append(KCLResult(sub, output_format=output_format))
-    if not results:
-        results.append(KCLResult(resp, output_format=output_format))
+        pairs = [(doc, "") for doc in yaml_docs]
+    results = [
+        KCLResult(
+            ExecProgramResult(yaml_result=yaml_doc, json_result=json_doc),
+            output_format=output_format,
+        )
+        for yaml_doc, json_doc in pairs
+    ]
     return KCLResultList(results, raw=resp)
 
 
 def run(path: str, *opts: Option) -> Tuple[KCLResultList, Optional[Exception]]:
     """Evaluate ``path`` with optional ``opts`` and return ``(results, error)``.
 
-    Mirrors ``kcl.Run``.
+    Mirrors ``kcl.Run``: ``error`` is ``None`` on success, otherwise the
+    results are empty and ``error`` carries the runtime's message (a parse
+    or type error, a failed ``check`` block or ``assert``, ...).
     """
     options = ExecProgramOptions(k_filename_list=[path])
     _apply(options, opts)
     args, output_format = _to_args(options)
     agent = options.plugin_agent if options.plugin_agent is not None else _plugin.plugin_agent_addr
-    return _exec(args, agent, output_format)
+    return _exec(args, agent, output_format, options.logger)
 
 
 def run_files(paths: Sequence[str], *opts: Option) -> Tuple[KCLResultList, Optional[Exception]]:
@@ -962,7 +995,7 @@ def run_files(paths: Sequence[str], *opts: Option) -> Tuple[KCLResultList, Optio
     _apply(options, opts)
     args, output_format = _to_args(options)
     agent = options.plugin_agent if options.plugin_agent is not None else _plugin.plugin_agent_addr
-    return _exec(args, agent, output_format)
+    return _exec(args, agent, output_format, options.logger)
 
 
 def must_run(path: str, *opts: Option) -> KCLResultList:
