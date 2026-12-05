@@ -42,6 +42,8 @@ from kcl_lib import (
     with_external_pkg_name_and_path,
     with_external_pkgs,
     with_fast_eval,
+    with_full_type_path,
+    with_include_schema_type_path,
     with_k_filenames,
     with_logger,
     with_options,
@@ -70,6 +72,7 @@ from kcl_lib.kcl import (
     ExecProgramOptions,
     _apply_settings,
     _to_args,
+    _yaml_lines,
 )
 
 
@@ -788,6 +791,154 @@ def test_with_external_pkg_name_and_path_resolves_imports():
         "a": {"name": "b instance in a"},
         "a_c": {"name": "c instance in a"},
     }
+
+
+# ---------------------------------------------------------------------------
+# with_include_schema_type_path / with_full_type_path (kcl-go's ``_type`` hook)
+# ---------------------------------------------------------------------------
+
+
+def _run_get_schema_ty(*opts):
+    root = pathlib.Path("./tests/test_data/get_schema_ty").resolve()
+    return run(
+        str(root / "aaa" / "main.k"),
+        with_external_pkg_name_and_path("bbb", str(root / "bbb")),
+        with_external_pkg_name_and_path("ccc", str(root / "ccc")),
+        *opts,
+    )
+
+
+def test_include_schema_type_path_shortens_type_to_schema_name():
+    """Like kcl-go, ``_type`` holds the bare schema name by default."""
+    results, err = _run_get_schema_ty(with_include_schema_type_path(True))
+    assert err is None
+    expected = {
+        "a": {"name": "b instance in a", "_type": "B"},
+        "a_c": {"name": "c instance in a", "_type": "C"},
+    }
+    assert results.to_dict() == expected
+    assert json.loads(results.json_string()) == expected
+    assert results.yaml_string() == (
+        "a:\n  name: b instance in a\n  _type: B\n"
+        "a_c:\n  name: c instance in a\n  _type: C"
+    )
+    # The raw results stay as the runtime emitted them.
+    assert '"_type": "bbb.B"' in results.get_raw_json_result()
+    assert "_type: bbb.B" in results.get_raw_yaml_result()
+
+
+def test_with_full_type_path_keeps_package_path():
+    """``with_full_type_path`` keeps the path and implies the type paths."""
+    results, err = _run_get_schema_ty(with_full_type_path(True))
+    assert err is None
+    assert results.to_dict() == {
+        "a": {"name": "b instance in a", "_type": "bbb.B"},
+        "a_c": {"name": "c instance in a", "_type": "ccc.C"},
+    }
+    assert results.yaml_string() == results.get_raw_yaml_result()
+
+    results, err = _run_get_schema_ty(
+        with_include_schema_type_path(True), with_full_type_path(False)
+    )
+    assert err is None
+    assert results.first().get("a._type") == "B"
+
+
+def test_full_type_path_turns_on_include_schema_type_path():
+    """Like kcl-go, ``with_full_type_path(True)`` wins over an explicit
+    ``with_include_schema_type_path(False)``."""
+    opts = ExecProgramOptions(k_filename_list=["/tmp/x.k"])
+    with_include_schema_type_path(False)(opts)
+    with_full_type_path(True)(opts)
+    args, _ = _to_args(opts)
+    assert args.include_schema_type_path is True
+
+    args, _ = _to_args(ExecProgramOptions(k_filename_list=["/tmp/x.k"]))
+    assert args.include_schema_type_path is False
+
+
+@pytest.mark.parametrize("output_format", [None, "json", "yaml"])
+def test_type_paths_shortened_in_nested_lists(tmp_path, output_format):
+    """Schema instances inside lists are shortened too, in every format."""
+    if output_format == "yaml":
+        # A YAML-only result is decoded from its YAML, which needs PyYAML
+        # for lists of mappings.
+        pytest.importorskip("yaml")
+    (tmp_path / "kcl.mod").write_text('[package]\nname = "app"\n', encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "models.k").write_text(
+        "schema Port:\n    port: int = 80\n\n"
+        "schema Service:\n    name: str\n    ports: [Port] = [Port {}]\n",
+        encoding="utf-8",
+    )
+    path = tmp_path / "main.k"
+    path.write_text(
+        'import sub\n\nsvc = sub.Service {name = "a"}\n'
+        "lst = [sub.Port {port = 1}, {plain = 1}]\n",
+        encoding="utf-8",
+    )
+    opts = [with_include_schema_type_path(True)]
+    if output_format:
+        opts.append(with_output_format(output_format))
+    results, err = run(str(path), *opts)
+    assert err is None
+    expected = {
+        "svc": {"name": "a", "ports": [{"port": 80, "_type": "Port"}], "_type": "Service"},
+        "lst": [{"port": 1, "_type": "Port"}, {"plain": 1}],
+    }
+    assert results.to_dict() == expected
+    assert json.loads(results.json_string()) == expected
+    if output_format != "json":
+        assert results.yaml_string() == (
+            "svc:\n  name: a\n  ports:\n  - port: 80\n    _type: Port\n"
+            "  _type: Service\nlst:\n- port: 1\n  _type: Port\n- plain: 1"
+        )
+
+
+def test_type_paths_without_package_keep_runtime_rendering(tmp_path):
+    """A document with no qualified ``_type`` is not rendered again."""
+    path = tmp_path / "main.k"
+    path.write_text(
+        "schema A:\n    s: str = 'multi\\nline'\n\na = A {}\n", encoding="utf-8"
+    )
+    results, err = run(str(path), with_include_schema_type_path(True))
+    assert err is None
+    assert results.to_dict() == {"a": {"s": "multi\nline", "_type": "A"}}
+    assert results.yaml_string() == results.get_raw_yaml_result()
+
+
+def test_settings_include_schema_type_path_shortens_type(tmp_path):
+    """``include_schema_type_path: true`` in ``kcl.yaml`` gets the hook too."""
+    pytest.importorskip("yaml")
+    (tmp_path / "kcl.yaml").write_text(
+        "kcl_cli_configs:\n  include_schema_type_path: true\n", encoding="utf-8"
+    )
+    root = pathlib.Path("./tests/test_data/get_schema_ty").resolve()
+    results, err = run(
+        str(root / "aaa" / "main.k"),
+        with_settings(str(tmp_path / "kcl.yaml")),
+        with_external_pkg_name_and_path("bbb", str(root / "bbb")),
+        with_external_pkg_name_and_path("ccc", str(root / "ccc")),
+    )
+    assert err is None
+    assert results.first().get("a._type") == "B"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"_type": "B", "s": "hello world", "u": "ünï", "path": "a/b.c-d"},
+        {"y": "y", "no": "No", "null": None, "num": "123", "date": "2001-12-14"},
+        {"colon": "a: b", "hash": "#x", "dash": "-x", "lead": " x", "end": "x "},
+        {"quote": "it's", "nl": "multi\nline", "tab": "a\tb", "nel": "a\x85b"},
+        {"emoji": "😀\x01", "floats": [1.5, 1e20, float("inf")], "empty": [{}, []]},
+        {"nested": [[1, [2]], {"k": [{"a": None}]}], "": "", "bool": True},
+    ],
+)
+def test_rendered_yaml_reads_back_as_the_same_value(value):
+    """A re-rendered document loads back unchanged in a YAML reader."""
+    yaml = pytest.importorskip("yaml")
+    assert yaml.safe_load("\n".join(_yaml_lines(value))) == value
 
 
 # ---------------------------------------------------------------------------

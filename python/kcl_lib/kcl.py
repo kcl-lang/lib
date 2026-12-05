@@ -21,8 +21,10 @@ underlying pyo3 runtime; the only existing third-party dependency is
 from __future__ import annotations
 
 import json as _json
+import math
 import os
 import pathlib
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -103,6 +105,7 @@ __all__ = [
     "with_sort_keys",
     "with_output_format",
     "with_include_schema_type_path",
+    "with_full_type_path",
     "with_show_hidden",
     "with_strict_range_check",
     "with_fast_eval",
@@ -181,6 +184,11 @@ class ExecProgramOptions:
     sort_keys: Optional[bool] = None
     show_hidden: Optional[bool] = None
     include_schema_type_path: Optional[bool] = None
+    # Keep the full package path in ``_type`` values (mirrors kcl-go's
+    # ``WithFullTypePath``). Not a proto field: it turns
+    # ``include_schema_type_path`` on and skips the ``_type`` rewrite in
+    # :func:`_exec`.
+    full_type_path: Optional[bool] = None
     strict_range_check: Optional[bool] = None
     fast_eval: Optional[bool] = None
     print_override_ast: Optional[bool] = None
@@ -379,6 +387,10 @@ def _to_args(opts: ExecProgramOptions) -> Tuple[ExecProgramArgs, str]:
         args.show_hidden = opts.show_hidden
     if opts.include_schema_type_path is not None:
         args.include_schema_type_path = opts.include_schema_type_path
+    if opts.full_type_path:
+        # Like kcl-go's ``WithFullTypePath``, asking for the full paths also
+        # turns the schema type paths on.
+        args.include_schema_type_path = True
     if opts.strict_range_check is not None:
         args.strict_range_check = opts.strict_range_check
     if opts.fast_eval is not None:
@@ -579,9 +591,28 @@ def with_show_hidden(b: bool) -> Option:
 
 
 def with_include_schema_type_path(b: bool) -> Option:
-    """Include schema type path in the rendered result."""
+    """Add a ``_type`` attribute naming its schema to each schema instance.
+
+    Like kcl-go, the facade shortens every ``_type`` value to the bare
+    schema name (``pkg.sub.Model`` -> ``Model``); use
+    :func:`with_full_type_path` to keep the full path.
+    """
     opt = _BoolOption(b)
     opt._field = "include_schema_type_path"
+    return opt
+
+
+def with_full_type_path(b: bool) -> Option:
+    """Keep the full package path in ``_type`` values (``pkg.sub.Model``).
+
+    Without it, the ``_type`` values that
+    :func:`with_include_schema_type_path` adds are shortened to the bare
+    schema name, the way kcl-go's default result hook does. ``True`` also
+    turns ``include_schema_type_path`` on. Mirrors kcl-go's
+    ``WithFullTypePath``.
+    """
+    opt = _BoolOption(b)
+    opt._field = "full_type_path"
     return opt
 
 
@@ -868,6 +899,141 @@ def _yaml_scalar(value: str) -> Any:
         return value
 
 
+def _shorten_type_paths(value: Any) -> bool:
+    """Shorten every ``_type`` value in ``value`` to its last path segment.
+
+    Port of kcl-go's ``typeAttributeHook`` (``pkg.sub.Model`` -> ``Model``),
+    applied in place. kcl-go only walks nested mappings; this also walks
+    lists, so schema instances inside a list are shortened too (as in the
+    C++ and Swift facades). Returns ``True`` when a value changed.
+    """
+    changed = False
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "_type" and isinstance(item, str):
+                short = item.rsplit(".", 1)[-1]
+                if short != item:
+                    value[key] = short
+                    changed = True
+            elif _shorten_type_paths(item):
+                changed = True
+    elif isinstance(value, list):
+        for item in value:
+            if _shorten_type_paths(item):
+                changed = True
+    return changed
+
+
+# Plain YAML scalars that a YAML 1.1 or 1.2 reader would not load as a
+# string: they are quoted when emitted.
+_YAML_RESERVED_WORDS = frozenset(
+    ("null", "true", "false", "yes", "no", "on", "off", "y", "n")
+)
+# Strings that stay plain: they start with a letter or ``_`` (so they can't
+# be read as a number, date or YAML indicator) and hold no ``:`` or ``#``.
+_YAML_PLAIN_STR = re.compile(r"[^\W\d][\w ./-]*")
+
+
+def _yaml_str(text: str) -> str:
+    """Render ``text`` as a YAML scalar that reads back as the same string."""
+    if (
+        _YAML_PLAIN_STR.fullmatch(text)
+        and not text.endswith(" ")
+        and text.lower() not in _YAML_RESERVED_WORDS
+    ):
+        return text
+    if text.isprintable():
+        return "'" + text.replace("'", "''") + "'"
+    out = []
+    for ch in text:
+        if ch in '"\\':
+            out.append("\\" + ch)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch.isprintable():
+            out.append(ch)
+        elif ord(ch) <= 0xFF:
+            out.append(f"\\x{ord(ch):02x}")
+        elif ord(ch) <= 0xFFFF:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(f"\\U{ord(ch):08x}")
+    return '"' + "".join(out) + '"'
+
+
+def _yaml_flow_scalar(value: Any) -> str:
+    """Render a scalar, an empty mapping or an empty list on one line."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if math.isnan(value):
+            return ".nan"
+        if math.isinf(value):
+            return ".inf" if value > 0 else "-.inf"
+        text = repr(value)
+        # YAML 1.1 readers (PyYAML) need a ``.`` to load ``1e+20`` as a float.
+        if "." not in text and "e" in text:
+            text = text.replace("e", ".0e", 1)
+        return text
+    if isinstance(value, dict):
+        return "{}"
+    if isinstance(value, list):
+        return "[]"
+    return _yaml_str(str(value))
+
+
+def _yaml_lines(value: Any) -> List[str]:
+    """Render ``value`` as block YAML lines in the runtime's layout."""
+    if isinstance(value, dict) and value:
+        lines: List[str] = []
+        for key, item in value.items():
+            name = _yaml_str(str(key))
+            if isinstance(item, dict) and item:
+                lines.append(name + ":")
+                lines.extend("  " + line for line in _yaml_lines(item))
+            elif isinstance(item, list) and item:
+                # The runtime does not indent a list under its key.
+                lines.append(name + ":")
+                lines.extend(_yaml_lines(item))
+            else:
+                lines.append(name + ": " + _yaml_flow_scalar(item))
+        return lines
+    if isinstance(value, list) and value:
+        lines = []
+        for item in value:
+            first, *rest = _yaml_lines(item)
+            lines.append("- " + first)
+            lines.extend("  " + line for line in rest)
+        return lines
+    return [_yaml_flow_scalar(value)]
+
+
+def _shorten_document_type_paths(yaml_doc: str, json_doc: str) -> Tuple[str, str]:
+    """Apply :func:`_shorten_type_paths` to one ``(yaml, json)`` document.
+
+    A document without a qualified ``_type`` is returned unchanged, so it
+    keeps the runtime's rendering. A rewritten document is rendered again
+    from its value, and always gets a JSON rendering so
+    :meth:`KCLResult.to_dict` does not have to read the new YAML back.
+    """
+    try:
+        value = _json.loads(json_doc) if json_doc else _load_yaml(yaml_doc)
+    except Exception:
+        # Leave a document we cannot decode as the runtime emitted it;
+        # ``KCLResult.to_dict`` reports the problem when it is read.
+        return yaml_doc, json_doc
+    if not _shorten_type_paths(value):
+        return yaml_doc, json_doc
+    new_yaml = "\n".join(_yaml_lines(value)) if yaml_doc else ""
+    return new_yaml, _json.dumps(value, ensure_ascii=False)
+
+
 class KCLResult:
     """Wrapper around :class:`ExecProgramResult` for ergonomic access.
 
@@ -884,7 +1050,10 @@ class KCLResult:
     def yaml_string(self) -> str:
         """Return this document's YAML as emitted by the runtime.
 
-        Empty when the run only produced JSON (``with_output_format("json")``).
+        A document whose ``_type`` values were shortened (see
+        :func:`with_include_schema_type_path`) is rendered again from its
+        value. Empty when the run only produced JSON
+        (``with_output_format("json")``).
         """
         return self.raw.yaml_result
 
@@ -892,8 +1061,9 @@ class KCLResult:
         """Return the JSON representation of this document.
 
         Prefers the document's line of the runtime-emitted ``json_result``
-        stream when present and falls back to converting ``yaml_result``
-        via :func:`json.dumps`.
+        stream when present (rendered again when its ``_type`` values were
+        shortened) and falls back to converting ``yaml_result`` via
+        :func:`json.dumps`.
         """
         if self.raw.json_result:
             return self.raw.json_result
@@ -1041,7 +1211,11 @@ def _coerce(value: Any, target: Any) -> Any:
 
 
 def _exec(
-    args: ExecProgramArgs, plugin_agent: int, output_format: str, logger: Any = None
+    args: ExecProgramArgs,
+    plugin_agent: int,
+    output_format: str,
+    logger: Any = None,
+    full_type_path: bool = False,
 ) -> Tuple[KCLResultList, Optional[Exception]]:
     """Call :meth:`API.exec_program` and package the response.
 
@@ -1055,6 +1229,10 @@ def _exec(
     runtime returns evaluation failures — failed ``check`` blocks,
     ``assert``, integer overflow under ``strict_range_check``, plugin
     errors — in ``err_message`` instead of raising.
+
+    When the run includes schema type paths and ``full_type_path`` is off,
+    the documents get kcl-go's ``_type`` rewrite (see
+    :func:`_shorten_type_paths`).
     """
     api = API(plugin_agent=plugin_agent)
     try:
@@ -1068,10 +1246,13 @@ def _exec(
             return KCLResultList([], raw=resp), err
     if resp.err_message:
         return KCLResultList([], raw=resp), Exception(resp.err_message)
-    return _wrap_response(resp, output_format=output_format), None
+    shorten = args.include_schema_type_path and not full_type_path
+    return _wrap_response(resp, output_format, shorten_type_paths=shorten), None
 
 
-def _wrap_response(resp: ExecProgramResult, output_format: str) -> KCLResultList:
+def _wrap_response(
+    resp: ExecProgramResult, output_format: str, shorten_type_paths: bool = False
+) -> KCLResultList:
     """Turn a single ``ExecProgramResult`` into a list of :class:`KCLResult`.
 
     A multi-document run (``manifests.yaml_stream``) emits its YAML
@@ -1081,6 +1262,11 @@ def _wrap_response(resp: ExecProgramResult, output_format: str) -> KCLResultList
     the mapping documents — lists and scalars in a stream are left out — so
     the two are paired by position only when their lengths agree; otherwise
     every document is decoded from its YAML.
+
+    With ``shorten_type_paths``, each document's ``_type`` values are
+    shortened to the bare schema name. The raw results
+    (:meth:`KCLResultList.get_raw_yaml_result` and friends) are left as the
+    runtime emitted them.
     """
     yaml_docs = [d for d in resp.yaml_result.split("\n---\n") if d.strip()]
     json_docs = [line for line in resp.json_result.split("\n") if line.strip()]
@@ -1092,6 +1278,8 @@ def _wrap_response(resp: ExecProgramResult, output_format: str) -> KCLResultList
         pairs = list(zip(yaml_docs, json_docs))
     else:
         pairs = [(doc, "") for doc in yaml_docs]
+    if shorten_type_paths:
+        pairs = [_shorten_document_type_paths(y, j) for y, j in pairs]
     results = [
         KCLResult(
             ExecProgramResult(yaml_result=yaml_doc, json_result=json_doc),
@@ -1113,7 +1301,7 @@ def run(path: str, *opts: Option) -> Tuple[KCLResultList, Optional[Exception]]:
     _apply(options, opts)
     args, output_format = _to_args(options)
     agent = options.plugin_agent if options.plugin_agent is not None else _plugin.plugin_agent_addr
-    return _exec(args, agent, output_format, options.logger)
+    return _exec(args, agent, output_format, options.logger, bool(options.full_type_path))
 
 
 def run_files(paths: Sequence[str], *opts: Option) -> Tuple[KCLResultList, Optional[Exception]]:
@@ -1122,7 +1310,7 @@ def run_files(paths: Sequence[str], *opts: Option) -> Tuple[KCLResultList, Optio
     _apply(options, opts)
     args, output_format = _to_args(options)
     agent = options.plugin_agent if options.plugin_agent is not None else _plugin.plugin_agent_addr
-    return _exec(args, agent, output_format, options.logger)
+    return _exec(args, agent, output_format, options.logger, bool(options.full_type_path))
 
 
 def must_run(path: str, *opts: Option) -> KCLResultList:

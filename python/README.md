@@ -58,7 +58,8 @@ Run options:
 | `with_disable_none(b)` | drop `None` values (`-n`) |
 | `with_sort_keys(b)` | sort mapping keys (`-k`) |
 | `with_show_hidden(b)` | include hidden (`_`-prefixed) fields (`-H`) |
-| `with_include_schema_type_path(b)` | include schema type paths in the result |
+| `with_include_schema_type_path(b)` | add a `_type` attribute to each schema instance, shortened to the schema name (`Model`) as in kcl-go |
+| `with_full_type_path(b)` | keep the full path in `_type` (`pkg.sub.Model`); implies `with_include_schema_type_path(True)` |
 | `with_strict_range_check(b)` | check numeric results against 32-bit ranges (`-r`) |
 | `with_fast_eval(b)` | fast evaluation mode |
 | `with_verbose(level)` | verbose level (`-v`) |
