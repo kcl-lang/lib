@@ -17,6 +17,54 @@ result = api.exec_program(args)
 print(result.yaml_result)
 ```
 
+## High-level API
+
+`kcl_lib` also exports a functional-options layer mirroring kcl-go's `pkg/kcl`. `run` / `run_files` assemble the `ExecProgramArgs` from `with_*` options and return a `(KCLResultList, error)` tuple. `must_run` returns the list and raises the error instead.
+
+```python
+import kcl_lib
+
+results, err = kcl_lib.run("main.k", kcl_lib.with_overrides(["app.replicas=3"]))
+if err is not None:
+    raise err
+print(results.first().get("app.replicas"))  # dotted-path lookup
+print(results.to_dict())
+
+results = kcl_lib.must_run(
+    "main.k",
+    kcl_lib.with_options(["env=prod"]),
+    kcl_lib.with_sourcemap_output("main.k.map"),
+)
+sourcemap = results.get_sourcemap()  # Source Map v3 JSON document
+```
+
+Run options:
+
+| Option | Notes |
+| --- | --- |
+| `with_code(code)` | in-memory KCL source |
+| `with_k_filenames(paths)` | more KCL files to evaluate |
+| `with_work_dir(path)` | working directory for relative paths |
+| `with_settings(path)` | load a `kcl.yaml` settings file; explicit options win |
+| `with_options(["key=value"])` | `-D` values read by `option("key")` |
+| `with_overrides(specs)` | `-O` override specs |
+| `with_print_overrides_ast(b)` | also write the overrides back to the source files |
+| `with_selectors(selectors)` | `-S` path selectors |
+| `with_external_pkgs(pkgs)` | `ExternalPkg` messages (`-E`) |
+| `with_external_pkg_name_and_path(name, path)` | one `-E name=path` package |
+| `with_output_format(fmt)` | `"yaml"` or `"json"` |
+| `with_error_format(fmt)` | `"pretty"`, `"short"`, `"arcanist"` or `"sarif"` |
+| `with_sourcemap_output(path)` | request a source map, read via `KCLResultList.get_sourcemap()` |
+| `with_disable_none(b)` | drop `None` values (`-n`) |
+| `with_sort_keys(b)` | sort mapping keys (`-k`) |
+| `with_show_hidden(b)` | include hidden (`_`-prefixed) fields (`-H`) |
+| `with_include_schema_type_path(b)` | include schema type paths in the result |
+| `with_strict_range_check(b)` | check numeric results against 32-bit ranges (`-r`) |
+| `with_fast_eval(b)` | fast evaluation mode |
+| `with_verbose(level)` | verbose level (`-v`) |
+| `with_debug(level)` | debug level (`-d`) |
+| `with_plugin_agent(addr)` | plugin agent address (see `kcl_lib.plugin`) |
+
 ## Developing
 
 Setup virtualenv:

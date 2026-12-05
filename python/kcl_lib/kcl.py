@@ -98,12 +98,19 @@ __all__ = [
     "with_settings",
     "with_work_dir",
     "with_external_pkgs",
+    "with_external_pkg_name_and_path",
     "with_disable_none",
     "with_sort_keys",
     "with_output_format",
     "with_include_schema_type_path",
     "with_show_hidden",
+    "with_strict_range_check",
+    "with_fast_eval",
+    "with_print_overrides_ast",
+    "with_verbose",
+    "with_debug",
     "with_error_format",
+    "with_sourcemap_output",
     "with_logger",
     "with_plugin_agent",
     "run",
@@ -174,9 +181,17 @@ class ExecProgramOptions:
     sort_keys: Optional[bool] = None
     show_hidden: Optional[bool] = None
     include_schema_type_path: Optional[bool] = None
+    strict_range_check: Optional[bool] = None
+    fast_eval: Optional[bool] = None
+    print_override_ast: Optional[bool] = None
+    verbose: Optional[int] = None
+    debug: Optional[int] = None
     # Diagnostic output format (``--error_format``): one of "pretty"
     # (default), "short", "arcanist" or "sarif".
     error_format: Optional[str] = None
+    # Requested Source Map v3 output path (``--sourcemap``). ``None`` leaves
+    # the proto's optional ``sourcemap_output`` unset.
+    sourcemap_output: Optional[str] = None
     # Output format selector ("json", "yaml"). Not a real proto field in
     # the Python ``ExecProgramArgs``; stored here so result helpers can
     # pick the right representation. When ``output_format == "json"`` we
@@ -364,8 +379,20 @@ def _to_args(opts: ExecProgramOptions) -> Tuple[ExecProgramArgs, str]:
         args.show_hidden = opts.show_hidden
     if opts.include_schema_type_path is not None:
         args.include_schema_type_path = opts.include_schema_type_path
+    if opts.strict_range_check is not None:
+        args.strict_range_check = opts.strict_range_check
+    if opts.fast_eval is not None:
+        args.fast_eval = opts.fast_eval
+    if opts.print_override_ast is not None:
+        args.print_override_ast = opts.print_override_ast
+    if opts.verbose is not None:
+        args.verbose = opts.verbose
+    if opts.debug is not None:
+        args.debug = opts.debug
     if opts.error_format:
         args.error_format = opts.error_format
+    if opts.sourcemap_output is not None:
+        args.sourcemap_output = opts.sourcemap_output
 
     output_format = opts.output_format or "yaml"
     if opts.output_format:
@@ -504,6 +531,15 @@ def with_external_pkgs(pkgs: Sequence[ExternalPkg]) -> Option:
     return _ExternalPkgs(pkgs)
 
 
+def with_external_pkg_name_and_path(name: str, path: str) -> Option:
+    """Attach one external KCL package by name and path (``-E name=path``).
+
+    Shorthand for ``with_external_pkgs([ExternalPkg(pkg_name=name,
+    pkg_path=path)])``; mirrors kcl-go's ``WithExternalPkgNameAndPath``.
+    """
+    return _ExternalPkgs([ExternalPkg(pkg_name=name, pkg_path=path)])
+
+
 class _BoolOption(Option):
     """Toggle a boolean flag on :class:`ExecProgramOptions`.
 
@@ -549,6 +585,70 @@ def with_include_schema_type_path(b: bool) -> Option:
     return opt
 
 
+def with_strict_range_check(b: bool) -> Option:
+    """Toggle ``strict_range_check`` (``-r``).
+
+    Numeric results are then checked against the 32-bit integer and float
+    ranges, and an overflow fails the run.
+    """
+    opt = _BoolOption(b)
+    opt._field = "strict_range_check"
+    return opt
+
+
+def with_fast_eval(b: bool) -> Option:
+    """Toggle the runtime's fast evaluation mode (``fast_eval``)."""
+    opt = _BoolOption(b)
+    opt._field = "fast_eval"
+    return opt
+
+
+def with_print_overrides_ast(b: bool) -> Option:
+    """Write ``with_overrides`` changes back to the KCL source files.
+
+    Sets ``print_override_ast``: besides evaluating with the overrides
+    applied, the runtime rewrites the overridden files in place. Mirrors
+    kcl-go's ``WithPrintOverridesAST``.
+    """
+    opt = _BoolOption(b)
+    opt._field = "print_override_ast"
+    return opt
+
+
+class _IntOption(Option):
+    """Set an integer field on :class:`ExecProgramOptions`.
+
+    The integer counterpart of :class:`_BoolOption`: the factories below
+    set ``_field`` to the dataclass attribute to assign.
+    """
+
+    _field: str = ""  # populated by the factories
+
+    def __init__(self, value: int) -> None:
+        self.value = int(value)
+
+    def __call__(self, opts: ExecProgramOptions) -> None:
+        setattr(opts, self._field, self.value)
+
+
+def with_verbose(level: int) -> Option:
+    """Set the runtime's verbose level (``-v``)."""
+    opt = _IntOption(level)
+    opt._field = "verbose"
+    return opt
+
+
+def with_debug(level: int) -> Option:
+    """Set the runtime's debug level (``-d``); non-zero enables debug mode.
+
+    ``with_debug(True)`` is accepted and stored as level ``1``, the value a
+    ``debug: true`` entry in a ``kcl.yaml`` settings file maps to.
+    """
+    opt = _IntOption(level)
+    opt._field = "debug"
+    return opt
+
+
 class _OutputFormat(Option):
     def __init__(self, fmt: str) -> None:
         self.fmt = fmt
@@ -579,6 +679,25 @@ def with_error_format(fmt: str) -> Option:
     format (mirrors kcl-go's ``WithErrorFormat``).
     """
     return _ErrorFormat(fmt)
+
+
+class _SourcemapOutput(Option):
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+    def __call__(self, opts: ExecProgramOptions) -> None:
+        opts.sourcemap_output = self.path
+
+
+def with_sourcemap_output(path: str) -> Option:
+    """Request a Source Map v3 document for the generated YAML (``--sourcemap``).
+
+    The map links each generated YAML line back to the KCL source location
+    that produced it; read it from :meth:`KCLResultList.get_sourcemap`.
+    ``path`` is recorded as the map's ``file`` entry. Mirrors kcl-go's
+    ``WithSourcemapOutput``.
+    """
+    return _SourcemapOutput(path)
 
 
 class _Logger(Option):
@@ -881,6 +1000,14 @@ class KCLResultList:
 
     def get_raw_yaml_result(self) -> str:
         return self._raw.yaml_result if self._raw is not None else ""
+
+    def get_sourcemap(self) -> str:
+        """Return the Source Map v3 JSON document for the generated YAML.
+
+        Empty unless the run was started with :func:`with_sourcemap_output`
+        (mirrors kcl-go's ``KCLResultList.GetSourcemap``).
+        """
+        return self._raw.sourcemap if self._raw is not None else ""
 
 
 def _coerce(value: Any, target: Any) -> Any:
