@@ -65,6 +65,35 @@ Run options:
 | `with_debug(level)` | debug level (`-d`) |
 | `with_plugin_agent(addr)` | plugin agent address (see `kcl_lib.plugin`) |
 
+`validate(data_file, schema_file)` and `validate_code(data, code)` check JSON or YAML data against a KCL schema and return `True` or `False`. An optional `ValidateOptions` (kcl-go's `ValidateOptions`) picks the schema and the rest:
+
+```python
+import kcl_lib
+from kcl_lib.api import ExternalPkg
+
+ok = kcl_lib.validate(
+    "deployment.json",
+    "schemas/deployment.k",
+    kcl_lib.ValidateOptions(
+        schema="Deployment",
+        format="json",
+        external_pkgs=[ExternalPkg(pkg_name="k8s", pkg_path="/path/to/k8s")],
+    ),
+)
+
+code = "schema Person:\n    name: str\n\nschema Pet:\n    kind: str\n"
+assert kcl_lib.validate_code("kind: cat", code, opts=kcl_lib.ValidateOptions(schema="Pet"))
+```
+
+| Field | Notes |
+| --- | --- |
+| `schema` | schema to validate against; defaults to the first schema the code defines |
+| `attribute_name` | name the data is assigned to in the generated program (`kcl vet --attribute_name`) |
+| `format` | `"json"` or `"yaml"`; defaults to YAML, which also reads JSON. `validate_code`'s `format` argument takes precedence |
+| `external_pkgs` | `ExternalPkg` messages for the packages the schema imports (`-E`) |
+
+`validate` passes the schema file to the runtime by path, so its relative imports resolve and, inside a `kcl.mod` package, the declarations of the sibling files are visible too. `False` does not say why; the low-level `API.validate_code` (see [validate_code](#validate_code) below) returns the reason in `err_message`.
+
 ## Developing
 
 Setup virtualenv:

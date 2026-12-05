@@ -7,6 +7,7 @@ from .kcl import (
     KCLResultList,
     Option,
     TestOptions,
+    ValidateOptions,
     format_code,
     format_path,
     format_test_report,
