@@ -55,6 +55,54 @@ val api = API()
 val result = api.execProgram(args)
 ```
 
+## High-level API
+
+`com.kcl.Kcl` is a facade modelled on kcl-go's `pkg/kcl`. `Kcl.run` evaluates in-memory code, `Kcl.runFiles` evaluates files and `Kcl.runWithOpts` takes everything from options. Options are built with the `with*` factories, or set on the options bag in a trailing lambda. Each call returns a `KCLResultList` (a `List<KCLResult>`) with one entry per YAML document. Failures, including evaluation errors such as a failed `check` block or `assert`, raise `KclException`.
+
+```kotlin
+import com.kcl.Kcl
+
+val log = StringBuilder()
+val result = Kcl.runFiles(
+    "main.k",
+    Kcl.withOverrides("app.replicas=3"),
+    Kcl.withLogger(log), // receives the print() output
+    Kcl.withSourcemapOutput("main.k.map")
+)
+val replicas = result.first()?.getInt("app.replicas") // dotted-path lookup
+val sourcemap = result.sourcemap // Source Map v3 JSON document
+
+// the same options in a trailing lambda
+val doc = Kcl.runFiles(listOf("main.k")) {
+    overrides += "app.replicas=3"
+    logger = System.out
+}
+```
+
+Run options:
+
+| Option | Notes |
+| --- | --- |
+| `withCode(codes...)` | in-memory KCL source |
+| `withKFilenames(paths...)` | more KCL files to evaluate |
+| `withWorkDir(path)` | working directory for relative paths |
+| `withSettings(path)` | load a `kcl.yaml` settings file; explicit options win |
+| `withArgs(nameToValue)` | `-D` values read by `option("key")` |
+| `withOverrides(specs...)` | `-O` override specs |
+| `withPrintOverridesAST(b)` | also write the overrides back to the source files |
+| `withSelectors(selectors...)` | `-S` path selectors |
+| `withExternalPkgs(nameToPath)` | `-E` external packages |
+| `withSourcemapOutput(path)` | request a source map, read from `KCLResultList.sourcemap`; `path` becomes its `file` entry and no file is written |
+| `withLogger(appendable)` | write the `print()` output (`log_message`) to any `Appendable`, also for failed runs |
+| `withDisableNone(b)` | drop `None` values (`-n`) |
+| `withSortKeys(b)` | sort mapping keys (`-k`) |
+| `withShowHidden(b)` | include hidden (`_`-prefixed) fields (`-H`) |
+| `withIncludeSchemaTypePath(b)` | add a `_type` attribute to each schema instance |
+| `withStrictRangeCheck(b)` | check numeric results against 32-bit ranges (`-r`) |
+| `withFastEval(b)` | fast evaluation mode |
+| `withVerbose(level)` | verbose level (`-v`) |
+| `withDebug(b)` | debug mode (`-d`) |
+
 ## Developing
 
 - Install `Java 8+`

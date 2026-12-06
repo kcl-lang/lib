@@ -33,8 +33,12 @@ class KclOptionBag internal constructor() {
     var showHidden: Boolean? = null
     var includeSchemaTypePath: Boolean? = null
     var strictRangeCheck: Boolean? = null
+    var printOverrideAst: Boolean? = null
+    var fastEval: Boolean? = null
+    var sourcemapOutput: String? = null
     var verbose: Int? = null
     var debug: Int? = null
+    var logger: Appendable? = null
 
     /**
      * Materialise the bag into an [ExecProgramArgs] proto. When a settings
@@ -61,6 +65,9 @@ class KclOptionBag internal constructor() {
         if (showHidden == true) builder.showHidden = true
         if (includeSchemaTypePath == true) builder.includeSchemaTypePath = true
         if (strictRangeCheck == true) builder.strictRangeCheck = true
+        if (printOverrideAst == true) builder.printOverrideAst = true
+        if (fastEval == true) builder.fastEval = true
+        sourcemapOutput?.let { builder.sourcemapOutput = it }
         verbose?.takeIf { it > 0 }?.let { builder.verbose = it }
         debug?.takeIf { it != 0 }?.let { builder.debug = it }
         return builder.build()

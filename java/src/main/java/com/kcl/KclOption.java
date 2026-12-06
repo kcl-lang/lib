@@ -41,8 +41,12 @@ final class KclOptionBag {
     Boolean showHidden;
     Boolean includeSchemaTypePath;
     Boolean strictRangeCheck;
+    Boolean printOverrideAst;
+    Boolean fastEval;
+    String sourcemapOutput;
     Integer verbose;
     Integer debug;
+    Appendable logger;
 
     /**
      * Apply each option in order, mirroring kcl-go's {@code Option.Merge}.
@@ -91,6 +95,15 @@ final class KclOptionBag {
         }
         if (Boolean.TRUE.equals(strictRangeCheck)) {
             builder.setStrictRangeCheck(true);
+        }
+        if (Boolean.TRUE.equals(printOverrideAst)) {
+            builder.setPrintOverrideAst(true);
+        }
+        if (Boolean.TRUE.equals(fastEval)) {
+            builder.setFastEval(true);
+        }
+        if (sourcemapOutput != null) {
+            builder.setSourcemapOutput(sourcemapOutput);
         }
         if (verbose != null && verbose > 0) {
             builder.setVerbose(verbose);

@@ -171,6 +171,38 @@ public final class Kcl {
         return bag -> bag.strictRangeCheck = strictRangeCheck;
     }
 
+    /**
+     * Toggle {@code print_override_ast}: also write the {@link #withOverrides(String[]) override specs} back to the
+     * source files (kcl-go {@code WithPrintOverridesAST}); only {@code true} takes effect.
+     */
+    public static KclOption withPrintOverridesAST(boolean printOverridesAST) {
+        return bag -> bag.printOverrideAst = printOverridesAST;
+    }
+
+    /** Toggle {@code fast_eval}, the fast evaluation mode; only {@code true} takes effect. */
+    public static KclOption withFastEval(boolean fastEval) {
+        return bag -> bag.fastEval = fastEval;
+    }
+
+    /**
+     * Request a Source Map v3 document mapping the YAML output back to the KCL source (kcl-go
+     * {@code WithSourcemapOutput}). The document is returned by {@link KCLResultList#getSourcemap()}; {@code path} is
+     * recorded as its {@code file} entry, and no file is written.
+     */
+    public static KclOption withSourcemapOutput(String path) {
+        return bag -> bag.sourcemapOutput = path;
+    }
+
+    /**
+     * Write the runtime's {@code log_message}, the output of {@code print()}, to {@code logger} (kcl-go
+     * {@code WithLogger}). Any {@link Appendable} works, such as {@code System.out}, a {@link java.io.Writer} or a
+     * {@link StringBuilder}. The output is written before an evaluation error is raised, so it is kept for failed runs
+     * too. A failed write raises {@link KclException}.
+     */
+    public static KclOption withLogger(Appendable logger) {
+        return bag -> bag.logger = logger;
+    }
+
     /** Attach external packages (the {@code -E} flag) as package name to path entries. */
     public static KclOption withExternalPkgs(Map<String, String> nameToPath) {
         final List<ExternalPkg> values = new ArrayList<ExternalPkg>();
@@ -220,7 +252,23 @@ public final class Kcl {
         } catch (Exception e) {
             throw new KclException(e.getMessage(), e);
         }
+        writeLogMessage(bag.logger, resp.getLogMessage());
         return execResultToKCLResult(resp);
+    }
+
+    /**
+     * Write {@code log_message} to the logger before {@code err_message} is checked, as kcl-go's
+     * {@code ExecResultToKCLResult} does.
+     */
+    private static void writeLogMessage(Appendable logger, String logMessage) {
+        if (logger == null || logMessage.isEmpty()) {
+            return;
+        }
+        try {
+            logger.append(logMessage);
+        } catch (IOException e) {
+            throw new KclException("failed to write the KCL log message: " + e.getMessage(), e);
+        }
     }
 
     /**
@@ -236,7 +284,7 @@ public final class Kcl {
         String json = resp.getJsonResult();
         String yaml = resp.getYamlResult();
         if (json == null || json.trim().isEmpty()) {
-            return new KCLResultList(new ArrayList<KCLResult>(), json, yaml);
+            return new KCLResultList(new ArrayList<KCLResult>(), json, yaml, resp.getSourcemap());
         }
         List<String> documents = splitDocuments(yaml);
         List<Object> values = parseJsonStream(json);
@@ -250,7 +298,7 @@ public final class Kcl {
             Object value = i < values.size() ? values.get(i) : parseYamlDocument(document);
             results.add(new KCLResult(value, document));
         }
-        return new KCLResultList(results, json, yaml);
+        return new KCLResultList(results, json, yaml, resp.getSourcemap());
     }
 
     /**

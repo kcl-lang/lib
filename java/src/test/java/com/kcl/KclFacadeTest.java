@@ -1,12 +1,19 @@
 package com.kcl;
 
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
 import org.junit.Assert;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 import com.kcl.api.Spec.ExecProgramArgs;
 
@@ -17,6 +24,9 @@ import com.kcl.api.Spec.ExecProgramArgs;
 public class KclFacadeTest {
 
     private static final String FACADE_DIR = "./src/test_data/facade";
+
+    @Rule
+    public TemporaryFolder tmp = new TemporaryFolder();
 
     @Test
     public void testRunInlineCode() {
@@ -168,6 +178,102 @@ public class KclFacadeTest {
         args.put("env", "staging");
         KCLResultList result = Kcl.run("name = option(\"env\")", Kcl.withArgs(args));
         Assert.assertEquals(Optional.of("staging"), result.first().getString("name"));
+    }
+
+    @Test
+    public void testLoggerReceivesPrintOutput() {
+        StringBuilder log = new StringBuilder();
+        KCLResultList result = Kcl.run("print(\"hello\")\na = 1", Kcl.withLogger(log));
+        Assert.assertEquals("hello\n", log.toString());
+        Assert.assertEquals(Optional.of(1), result.first().getInt("a"));
+
+        // the output is written before the evaluation error is raised
+        StringBuilder failedLog = new StringBuilder();
+        Assert.assertThrows(KclException.class,
+                () -> Kcl.run("print(\"before\")\nassert False", Kcl.withLogger(failedLog)));
+        Assert.assertEquals("before\n", failedLog.toString());
+
+        // a logger that cannot be written to fails the run
+        Appendable broken = new Appendable() {
+            @Override
+            public Appendable append(CharSequence csq) throws IOException {
+                throw new IOException("disk full");
+            }
+
+            @Override
+            public Appendable append(CharSequence csq, int start, int end) throws IOException {
+                throw new IOException("disk full");
+            }
+
+            @Override
+            public Appendable append(char c) throws IOException {
+                throw new IOException("disk full");
+            }
+        };
+        KclException err = Assert.assertThrows(KclException.class,
+                () -> Kcl.run("print(\"x\")", Kcl.withLogger(broken)));
+        Assert.assertTrue(err.getMessage().contains("disk full"));
+        // without print() output the logger is not called
+        Assert.assertEquals(Optional.of(1), Kcl.run("a = 1", Kcl.withLogger(broken)).first().getInt("a"));
+    }
+
+    @Test
+    public void testPrintOverridesASTWritesOverridesBack() throws IOException {
+        File main = tmp.newFile("main.k");
+        Files.write(main.toPath(), "a = 1\n".getBytes(StandardCharsets.UTF_8));
+
+        KCLResultList plain = Kcl.runFiles(main.getPath(), Kcl.withOverrides("a=2"));
+        Assert.assertEquals(Optional.of(2), plain.first().getInt("a"));
+        Assert.assertEquals("a = 1\n", readFile(main));
+
+        KCLResultList printed = Kcl.runFiles(main.getPath(), Kcl.withOverrides("a=2"), Kcl.withPrintOverridesAST(true));
+        Assert.assertEquals(Optional.of(2), printed.first().getInt("a"));
+        Assert.assertEquals("a = 2\n", readFile(main));
+    }
+
+    private static String readFile(File file) throws IOException {
+        return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+    }
+
+    @Test
+    public void testSourcemapOutput() throws IOException {
+        Assert.assertEquals("", Kcl.runFiles("./src/test_data/schema.k").getSourcemap());
+
+        KCLResultList result = Kcl.runFiles("./src/test_data/schema.k", Kcl.withSourcemapOutput("schema.k.map"));
+        Assert.assertEquals(Optional.of(2), result.first().getInt("app.replicas"));
+        Map<?, ?> sourcemap = KclMappers.json().readValue(result.getSourcemap(), Map.class);
+        Assert.assertEquals(3, sourcemap.get("version"));
+        Assert.assertEquals("schema.k.map", sourcemap.get("file"));
+        List<?> sources = (List<?>) sourcemap.get("sources");
+        Assert.assertEquals(1, sources.size());
+        Assert.assertTrue(sources.get(0).toString().endsWith("schema.k"));
+    }
+
+    @Test
+    public void testFastEvalOption() {
+        KCLResultList result = Kcl.run("a = [i * 2 for i in range(3)]", Kcl.withFastEval(true));
+        Assert.assertEquals(Arrays.asList(0, 2, 4), result.first().get("a"));
+    }
+
+    @Test
+    public void testRunOptionsReachExecProgramArgs() {
+        ExecProgramArgs unset = materialize(Kcl.withCode("a = 1"));
+        Assert.assertFalse(unset.getPrintOverrideAst());
+        Assert.assertFalse(unset.getFastEval());
+        Assert.assertFalse(unset.hasSourcemapOutput());
+
+        ExecProgramArgs set = materialize(Kcl.withPrintOverridesAST(true), Kcl.withFastEval(true),
+                Kcl.withSourcemapOutput("first.map"), Kcl.withSourcemapOutput("main.k.map"));
+        Assert.assertTrue(set.getPrintOverrideAst());
+        Assert.assertTrue(set.getFastEval());
+        // the last path wins
+        Assert.assertEquals("main.k.map", set.getSourcemapOutput());
+    }
+
+    private static ExecProgramArgs materialize(KclOption... options) {
+        KclOptionBag bag = new KclOptionBag();
+        bag.applyAll(Arrays.asList(options));
+        return bag.toExecProgramArgs();
     }
 
     @Test

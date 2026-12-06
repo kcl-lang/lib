@@ -130,8 +130,8 @@ data class KCLResult internal constructor(
 
 /**
  * Collection of [KCLResult] documents produced by a run, mirroring kcl-go's
- * `KCLResultList`. The raw runtime outputs are kept for callers that need the
- * untouched response.
+ * `KCLResultList`. The raw runtime outputs and the requested source map are
+ * kept for callers that need the untouched response.
  */
 class KCLResultList internal constructor(
     private val results: List<KCLResult>,
@@ -139,6 +139,12 @@ class KCLResultList internal constructor(
     val rawJsonResult: String,
     /** The untouched `yaml_result` emitted by the runtime. */
     val rawYamlResult: String,
+    /**
+     * The Source Map v3 document requested with [Kcl.withSourcemapOutput],
+     * mirroring kcl-go's `KCLResultList.GetSourcemap`; empty when none was
+     * requested.
+     */
+    val sourcemap: String,
 ) : List<KCLResult> by results {
 
     /** The first document, or `null` when empty. */
