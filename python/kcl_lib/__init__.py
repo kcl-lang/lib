@@ -51,6 +51,7 @@ from .kcl import (
     with_external_pkg_name_and_path,
     with_external_pkgs,
     with_fast_eval,
+    with_full_type_path,
     with_include_schema_type_path,
     with_k_filenames,
     with_logger,
