@@ -5,7 +5,8 @@ import com.fasterxml.jackson.core.JsonProcessingException
 /**
  * Structured view of one configuration document produced by a KCL run:
  * the parsed value (a [Map], [List] or scalar decoded from the runtime JSON
- * stream) plus the raw YAML document the runtime emitted for it.
+ * stream, or from the document's YAML when the stream has no value for it)
+ * plus the raw YAML document the runtime emitted for it.
  */
 data class KCLResult internal constructor(
     /** The raw decoded value: a `Map<String, Any?>`, `List<Any?>` or scalar,

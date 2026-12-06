@@ -67,6 +67,30 @@ public class KclFacadeTest {
     }
 
     @Test
+    public void testRunMixedStreamDocuments() {
+        // The runtime's JSON stream only holds the mapping documents of a
+        // stream; None, lists and scalars are in yaml_result alone.
+        String code = "import manifests\nmanifests.yaml_stream([{a = 1}, None, {b = 2}, [1, 2], \"s\", {c = 3}])";
+        KCLResultList result = Kcl.run(code);
+        Assert.assertEquals(6, result.size());
+        Assert.assertEquals(Optional.of(1), result.get(0).getInt("a"));
+        Assert.assertEquals("null", result.get(1).yamlString());
+        Assert.assertNull(result.get(1).getValue());
+        Assert.assertEquals("b: 2", result.get(2).yamlString());
+        Assert.assertEquals(Optional.of(2), result.get(2).getInt("b"));
+        Assert.assertNull(result.get(2).get("c"));
+        Assert.assertEquals(Arrays.asList(1, 2), result.get(3).toList());
+        Assert.assertEquals("s", result.get(4).getValue());
+        Assert.assertEquals(Optional.of(3), result.get(5).getInt("c"));
+
+        // a scalar ahead of a mapping
+        KCLResultList scalarFirst = Kcl.run("import manifests\nmanifests.yaml_stream([1, {a = 1}])");
+        Assert.assertEquals(2, scalarFirst.size());
+        Assert.assertEquals(1, scalarFirst.get(0).getValue());
+        Assert.assertEquals(Optional.of(1), scalarFirst.get(1).getInt("a"));
+    }
+
+    @Test
     public void testRunFiles() {
         KCLResultList result = Kcl.runFiles("./src/test_data/schema.k");
         Assert.assertEquals(Optional.of(2), result.first().getInt("app.replicas"));
@@ -304,6 +328,17 @@ public class KclFacadeTest {
         com.kcl.api.Spec.ExecProgramResult listDoc = com.kcl.api.Spec.ExecProgramResult.newBuilder()
                 .setJsonResult("[[1, 2]]").setYamlResult("- 1\n- 2").build();
         Assert.assertEquals(Arrays.asList(1, 2), Kcl.execResultToKCLResult(listDoc).first().toList());
+
+        // fewer JSON values than documents: every document is decoded from its YAML
+        com.kcl.api.Spec.ExecProgramResult mixed = com.kcl.api.Spec.ExecProgramResult.newBuilder()
+                .setJsonResult("{\"x\": 1}\n{\"y\": 2}").setYamlResult("x: 1\n---\nnull\n---\n'y': 2\n---\n- 3")
+                .build();
+        KCLResultList mixedParsed = Kcl.execResultToKCLResult(mixed);
+        Assert.assertEquals(4, mixedParsed.size());
+        Assert.assertEquals(Optional.of(1), mixedParsed.get(0).getInt("x"));
+        Assert.assertNull(mixedParsed.get(1).getValue());
+        Assert.assertEquals(Optional.of(2), mixedParsed.get(2).getInt("y"));
+        Assert.assertEquals(Arrays.asList(3), mixedParsed.get(3).toList());
 
         // err_message becomes an exception
         com.kcl.api.Spec.ExecProgramResult failed = com.kcl.api.Spec.ExecProgramResult.newBuilder()

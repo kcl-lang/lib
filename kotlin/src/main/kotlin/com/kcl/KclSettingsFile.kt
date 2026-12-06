@@ -28,7 +28,12 @@ internal class KclSettingsFile private constructor(
     private val options: List<Spec.Argument>,
 ) {
     companion object {
-        internal val YAML = Yaml(SafeConstructor())
+        /**
+         * A new SnakeYAML loader. A [Yaml] instance keeps per-parse state and
+         * is not thread-safe, while the facade can be called from any thread,
+         * so every parse gets its own.
+         */
+        internal fun yaml(): Yaml = Yaml(SafeConstructor())
 
         /**
          * Load and parse a settings file. Missing or unparsable files raise
@@ -45,7 +50,7 @@ internal class KclSettingsFile private constructor(
                 return KclSettingsFile(null, emptyList())
             }
             val root = try {
-                YAML.load<Any>(text)
+                yaml().load<Any>(text)
             } catch (e: RuntimeException) {
                 throw KclException("kcl.WithSettings($filename): ${e.message}", e)
             }

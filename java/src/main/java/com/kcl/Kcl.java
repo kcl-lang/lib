@@ -273,9 +273,14 @@ public final class Kcl {
 
     /**
      * Turn an {@link ExecProgramResult} into a {@link KCLResultList}, mirroring kcl-go's {@code ExecResultToKCLResult}:
-     * a non-empty {@code err_message} becomes an exception; the document list is built by splitting {@code yaml_result}
-     * on {@code ---} separators while the decoded values come from the runtime JSON stream (with a YAML per-document
-     * fallback).
+     * a non-empty {@code err_message} becomes an exception, and the document list is built by splitting
+     * {@code yaml_result} on {@code ---} separators.
+     *
+     * <p>
+     * The values come from the runtime JSON stream when it lines up with the documents. In a multi-document run the
+     * stream only carries the mapping documents: {@code None}, lists and scalars of a {@code manifests.yaml_stream}
+     * appear in {@code yaml_result} alone. So the values are paired with the documents by position only when their
+     * counts agree; otherwise every document is decoded from its own YAML, as kcl-go does for all documents.
      */
     static KCLResultList execResultToKCLResult(ExecProgramResult resp) {
         if (resp.getErrMessage() != null && !resp.getErrMessage().isEmpty()) {
@@ -286,17 +291,26 @@ public final class Kcl {
         if (json == null || json.trim().isEmpty()) {
             return new KCLResultList(new ArrayList<KCLResult>(), json, yaml, resp.getSourcemap());
         }
-        List<String> documents = splitDocuments(yaml);
+        List<String> documents = new ArrayList<String>();
+        for (String document : splitDocuments(yaml)) {
+            if (!document.trim().isEmpty()) {
+                documents.add(document);
+            }
+        }
         List<Object> values = parseJsonStream(json);
         List<KCLResult> results = new ArrayList<KCLResult>();
-        int count = Math.max(documents.size(), values.size());
-        for (int i = 0; i < count; i++) {
-            String document = i < documents.size() ? documents.get(i) : null;
-            if (document != null && document.trim().isEmpty() && i >= values.size()) {
-                continue;
+        if (documents.isEmpty()) {
+            for (Object value : values) {
+                results.add(new KCLResult(value, null));
             }
-            Object value = i < values.size() ? values.get(i) : parseYamlDocument(document);
-            results.add(new KCLResult(value, document));
+        } else if (documents.size() == values.size()) {
+            for (int i = 0; i < documents.size(); i++) {
+                results.add(new KCLResult(values.get(i), documents.get(i)));
+            }
+        } else {
+            for (String document : documents) {
+                results.add(new KCLResult(parseYamlDocument(document), document));
+            }
         }
         return new KCLResultList(results, json, yaml, resp.getSourcemap());
     }

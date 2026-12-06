@@ -13,6 +13,8 @@ import org.junit.jupiter.api.io.TempDir
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 
 /**
  * Tests for the high-level [Kcl] facade: inline code runs, file runs,
@@ -61,6 +63,30 @@ class KclFacadeTest {
         assertEquals(2, result.tail()!!.getInt("y"))
         assertTrue(result.rawYamlResult.contains("---"))
         assertTrue(result[0].yamlString().contains("x: 1"))
+    }
+
+    @Test
+    fun testRunMixedStreamDocuments() {
+        // The runtime's JSON stream only holds the mapping documents of a
+        // stream; None, lists and scalars are in yaml_result alone.
+        val code = "import manifests\nmanifests.yaml_stream([{a = 1}, None, {b = 2}, [1, 2], \"s\", {c = 3}])"
+        val result = Kcl.run(code)
+        assertEquals(6, result.size)
+        assertEquals(1, result[0].getInt("a"))
+        assertEquals("null", result[1].yamlString())
+        assertNull(result[1].value)
+        assertEquals("b: 2", result[2].yamlString())
+        assertEquals(2, result[2].getInt("b"))
+        assertNull(result[2].get("c"))
+        assertEquals(listOf(1, 2), result[3].toList())
+        assertEquals("s", result[4].value)
+        assertEquals(3, result[5].getInt("c"))
+
+        // a scalar ahead of a mapping
+        val scalarFirst = Kcl.run("import manifests\nmanifests.yaml_stream([1, {a = 1}])")
+        assertEquals(2, scalarFirst.size)
+        assertEquals(1, scalarFirst[0].value)
+        assertEquals(1, scalarFirst[1].getInt("a"))
     }
 
     @Test
@@ -326,6 +352,18 @@ class KclFacadeTest {
             .build()
         assertEquals(listOf(1, 2), Kcl.execResultToKCLResult(listDoc).first()!!.toList())
 
+        // fewer JSON values than documents: every document is decoded from its YAML
+        val mixed = ExecProgramResult.newBuilder()
+            .setJsonResult("{\"x\": 1}\n{\"y\": 2}")
+            .setYamlResult("x: 1\n---\nnull\n---\n'y': 2\n---\n- 3")
+            .build()
+        val mixedParsed = Kcl.execResultToKCLResult(mixed)
+        assertEquals(4, mixedParsed.size)
+        assertEquals(1, mixedParsed[0].getInt("x"))
+        assertNull(mixedParsed[1].value)
+        assertEquals(2, mixedParsed[2].getInt("y"))
+        assertEquals(listOf(3), mixedParsed[3].toList())
+
         // err_message becomes an exception (kcl-go ExecResultToKCLResult)
         val failed = ExecProgramResult.newBuilder().setErrMessage("boom").build()
         val err = assertThrows(KclException::class.java) { Kcl.execResultToKCLResult(failed) }
@@ -334,6 +372,30 @@ class KclFacadeTest {
         // a blank JSON mirror yields an empty result list (kcl-go semantics)
         val noJson = ExecProgramResult.newBuilder().setYamlResult("a: 1").build()
         assertTrue(Kcl.execResultToKCLResult(noJson).isEmpty())
+    }
+
+    @Test
+    fun testConcurrentYamlDocumentDecoding() {
+        // One JSON value for two documents, so both are decoded from their
+        // YAML. Runs on different threads must not see each other's documents.
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val tasks = (0 until 4).map { id ->
+                Callable {
+                    (0 until 2000).count { i ->
+                        val resp = ExecProgramResult.newBuilder()
+                            .setJsonResult("{\"id\": $id}")
+                            .setYamlResult("id: $id\n---\n- $i")
+                            .build()
+                        val parsed = Kcl.execResultToKCLResult(resp)
+                        parsed[0].getInt("id") != id || parsed[1].toList() != listOf(i)
+                    }
+                }
+            }
+            assertEquals(listOf(0, 0, 0, 0), pool.invokeAll(tasks).map { it.get() })
+        } finally {
+            pool.shutdownNow()
+        }
     }
 
     @Test
