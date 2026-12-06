@@ -15,6 +15,7 @@ from kcl_lib import (
     KCLResult,
     KCLResultList,
     TestOptions as KCLTestOptions,
+    ValidateOptions,
     format_code,
     format_path,
     format_test_report,
@@ -1034,6 +1035,113 @@ def test_get_full_schema_type_mapping_under_path_schema_name_filter():
     bbb_schemas = {s.schema_name: s for s in mapping["bbb"].schema_type}
     assert "B" in bbb_schemas
     assert "Base" not in bbb_schemas
+
+
+# ---------------------------------------------------------------------------
+# validate / validate_code with ValidateOptions
+# ---------------------------------------------------------------------------
+
+
+_PERSON_AND_PET = (
+    "schema Person:\n"
+    "    name: str\n"
+    "    age: int\n"
+    "    check:\n"
+    "        0 < age < 120\n"
+    "\n"
+    "schema Pet:\n"
+    "    kind: str\n"
+)
+
+
+def test_validate_code_rejects_invalid_data():
+    """Data that fails the schema's ``check`` block validates to ``False``."""
+    assert validate_code('{"name": "Alice", "age": 10}', _PERSON_AND_PET) is True
+    assert validate_code('{"name": "Alice", "age": 1000}', _PERSON_AND_PET) is False
+
+
+def test_validate_code_schema_option_selects_the_schema():
+    """Without ``schema`` the data is checked against the first schema."""
+    pet = '{"kind": "cat"}'
+    assert validate_code(pet, _PERSON_AND_PET) is False
+    assert validate_code(pet, _PERSON_AND_PET, opts=ValidateOptions(schema="Pet")) is True
+    assert validate_code(pet, _PERSON_AND_PET, opts=ValidateOptions(schema="Person")) is False
+    assert validate_code(pet, _PERSON_AND_PET, opts=ValidateOptions(schema="Missing")) is False
+
+
+def test_validate_code_attribute_name_option():
+    """The data is assigned to ``attribute_name`` in the generated program,
+    so a name the code already defines is rejected."""
+    code = "value = 1\n\nschema Pet:\n    kind: str\n"
+    pet = '{"kind": "cat"}'
+    clash = ValidateOptions(schema="Pet", attribute_name="value")
+    assert validate_code(pet, code, opts=clash) is False
+    free = ValidateOptions(schema="Pet", attribute_name="pet")
+    assert validate_code(pet, code, opts=free) is True
+
+
+def test_validate_code_format_option():
+    """``opts.format`` picks the data format; the ``format`` argument wins."""
+    yaml_pet = "kind: cat\n"
+    as_json = ValidateOptions(schema="Pet", format="json")
+    assert validate_code(yaml_pet, _PERSON_AND_PET, opts=ValidateOptions(schema="Pet")) is True
+    assert validate_code(yaml_pet, _PERSON_AND_PET, opts=as_json) is False
+    assert validate_code(yaml_pet, _PERSON_AND_PET, "yaml", as_json) is True
+
+
+def test_validate_code_external_pkgs_option():
+    """``external_pkgs`` resolves the packages the schema code imports."""
+    bbb = pathlib.Path("./tests/test_data/get_schema_ty/bbb").resolve()
+    code = "import bbb\n\nschema Owner:\n    pet: bbb.B\n"
+    data = '{"pet": {"name": "rex"}}'
+    assert validate_code(data, code, opts=ValidateOptions(schema="Owner")) is False
+    opts = ValidateOptions(
+        schema="Owner",
+        external_pkgs=[ExternalPkg(pkg_name="bbb", pkg_path=str(bbb))],
+    )
+    assert validate_code(data, code, opts=opts) is True
+
+
+def test_validate_resolves_imports_relative_to_the_schema_file(tmp_path):
+    """The schema file is passed by path, so its relative imports resolve."""
+    (tmp_path / "helper.k").write_text("type Port = int\n", encoding="utf-8")
+    schema = tmp_path / "service.k"
+    schema.write_text(
+        "import .helper\n\nschema Service:\n    port: helper.Port\n",
+        encoding="utf-8",
+    )
+    data = tmp_path / "service.yaml"
+    data.write_text("port: 80\n", encoding="utf-8")
+    assert validate(str(data), str(schema)) is True
+    data.write_text('port: "80"\n', encoding="utf-8")
+    assert validate(str(data), str(schema)) is False
+
+
+def test_validate_sees_the_kcl_mod_package_of_the_schema_file(tmp_path):
+    """Inside a ``kcl.mod`` package, sibling files' declarations are visible."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "kcl.mod").write_text(
+        '[package]\nname = "pkg"\nversion = "0.0.1"\n', encoding="utf-8"
+    )
+    (pkg / "app.k").write_text(
+        "schema App:\n    name: str\n    replicas: Replicas\n", encoding="utf-8"
+    )
+    (pkg / "types.k").write_text("type Replicas = int\n", encoding="utf-8")
+    data = tmp_path / "app.json"
+    data.write_text('{"name": "web", "replicas": 2}', encoding="utf-8")
+    opts = ValidateOptions(schema="App", format="json")
+    assert validate(str(data), str(pkg / "app.k"), opts) is True
+    # ``os.PathLike`` paths work as well.
+    assert validate(data, pkg / "app.k", opts) is True
+
+
+def test_validate_missing_schema_file_raises(tmp_path):
+    """A missing schema file is an error, not a failed validation."""
+    data = tmp_path / "data.json"
+    data.write_text("{}", encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        validate(str(data), str(tmp_path / "missing.k"))
 
 
 # ---------------------------------------------------------------------------

@@ -20,6 +20,7 @@ underlying pyo3 runtime; the only existing third-party dependency is
 
 from __future__ import annotations
 
+import errno
 import json as _json
 import math
 import os
@@ -92,6 +93,7 @@ __all__ = [
     "KCLResultList",
     "Option",
     "TestOptions",
+    "ValidateOptions",
     "with_code",
     "with_k_filenames",
     "with_options",
@@ -1372,27 +1374,91 @@ def override_file(
     return bool(resp.result)
 
 
-def validate_code(
-    data: Union[bytes, bytearray, str],
-    code: Union[bytes, bytearray, str],
-    format: str = "yaml",
+@dataclass
+class ValidateOptions:
+    """Options for :func:`validate` and :func:`validate_code`.
+
+    Mirrors kcl-go's ``ValidateOptions``. Fields left at their defaults
+    keep the runtime's behaviour.
+    """
+
+    # Schema the data is validated against. Empty selects the first schema
+    # the KCL code defines.
+    schema: str = ""
+    # Name the data is assigned to in the generated KCL program
+    # (``kcl vet --attribute_name``).
+    attribute_name: str = ""
+    # Data format, ``"json"`` or ``"yaml"``. Empty reads the data as YAML,
+    # which accepts JSON as well.
+    format: str = ""
+    # External KCL packages the schema code imports (``-E name=path``).
+    external_pkgs: List[ExternalPkg] = field(default_factory=list)
+
+
+def _validate(
+    args: ValidateCodeArgs,
+    format: Optional[str],
+    opts: Optional[ValidateOptions],
 ) -> bool:
-    """Validate ``data`` against schema ``code`` in memory."""
+    """Complete ``args`` from ``format`` and ``opts`` and run ``ValidateCode``."""
+    if opts is None:
+        opts = ValidateOptions()
+    args.schema = opts.schema
+    args.attribute_name = opts.attribute_name
+    args.format = format or opts.format or "yaml"
+    args.external_pkgs.extend(opts.external_pkgs)
     api = API(plugin_agent=_plugin.plugin_agent_addr)
-    args = ValidateCodeArgs(
-        data=bytes(data).decode("utf-8") if isinstance(data, (bytes, bytearray)) else data,
-        code=bytes(code).decode("utf-8") if isinstance(code, (bytes, bytearray)) else code,
-        format=format,
-    )
     resp: ValidateCodeResult = api.validate_code(args)
     return bool(resp.success)
 
 
-def validate(data_file: str, code_file: str) -> bool:
-    """Validate the data in ``data_file`` against the schema in ``code_file``."""
+def validate_code(
+    data: Union[bytes, bytearray, str],
+    code: Union[bytes, bytearray, str],
+    format: Optional[str] = None,
+    opts: Optional[ValidateOptions] = None,
+) -> bool:
+    """Validate ``data`` against the schema defined in ``code``, in memory.
+
+    Mirrors kcl-go's ``ValidateCode``: ``opts`` picks the schema, the
+    attribute name and the external packages ``code`` imports. ``data`` is
+    read as ``format`` (``"json"`` or ``"yaml"``), else as ``opts.format``,
+    else as YAML.
+
+    Returns ``False`` when the data does not satisfy the schema, and also
+    when ``code`` fails to compile, e.g. for an unknown ``opts.schema``.
+    The runtime's explanation is in the ``err_message`` returned by
+    ``kcl_lib.api.API().validate_code``.
+    """
+    args = ValidateCodeArgs(
+        data=bytes(data).decode("utf-8") if isinstance(data, (bytes, bytearray)) else data,
+        code=bytes(code).decode("utf-8") if isinstance(code, (bytes, bytearray)) else code,
+    )
+    return _validate(args, format, opts)
+
+
+def validate(
+    data_file: str,
+    code_file: str,
+    opts: Optional[ValidateOptions] = None,
+) -> bool:
+    """Validate the data in ``data_file`` against the schema in ``code_file``.
+
+    Mirrors kcl-go's ``Validate``: ``code_file`` is handed to the runtime
+    by path, so its imports resolve relative to it and, inside a
+    ``kcl.mod`` package, the declarations of the sibling files are visible
+    too. ``opts`` works as in :func:`validate_code`; the data is read as
+    YAML unless ``opts.format`` says otherwise.
+    """
     data = pathlib.Path(data_file).read_bytes()
-    code = pathlib.Path(code_file).read_bytes()
-    return validate_code(data, code)
+    code_path = os.fspath(code_file)
+    # The runtime reports a missing schema file as a failed validation,
+    # which a ``False`` result cannot tell apart from invalid data. Raise
+    # instead, as reading ``data_file`` above does.
+    if not os.path.exists(code_path):
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), code_path)
+    args = ValidateCodeArgs(data=data.decode("utf-8"), file=code_path)
+    return _validate(args, None, opts)
 
 
 @dataclass
