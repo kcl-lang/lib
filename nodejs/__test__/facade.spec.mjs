@@ -250,6 +250,57 @@ test('multi-document results split on --- with per-document access', (t) => {
   t.is(result.getRawJsonResult(), '{"a": 1}\n{"b": 2}')
 })
 
+test("stream documents the JSON stream leaves out get no value, not a neighbour's", (t) => {
+  // The runtime's JSON stream only carries the mapping documents of a
+  // multi-document stream, so pairing by position shifted every value after
+  // the first None, list or scalar onto the wrong document.
+  const code = [
+    'import manifests',
+    'deployment = {kind = "Deployment"}',
+    'service = {kind = "Service"}',
+    'manifests.yaml_stream([deployment, None, [1, 2], "text", service, {}])',
+  ].join('\n')
+  const result = Kcl.run(code)
+  t.deepEqual(
+    result.map((doc) => doc.yamlString),
+    ['kind: Deployment', 'null', '- 1\n- 2', 'text', 'kind: Service', '{}'],
+  )
+  t.deepEqual(
+    result.map((doc) => doc.value),
+    [{ kind: 'Deployment' }, undefined, undefined, undefined, { kind: 'Service' }, {}],
+  )
+  t.deepEqual(
+    result.map((doc) => doc.jsonString),
+    ['{"kind": "Deployment"}', '', '', '', '{"kind": "Service"}', '{}'],
+  )
+  t.is(result[4].get('kind'), 'Service')
+  const err = t.throws(() => result[1].toMap(), { instanceOf: KclError })
+  t.true(err.message.includes('yaml_stream'))
+})
+
+test('mapping documents with quoted or tricky keys keep their values in a mixed stream', (t) => {
+  const code =
+    'import manifests\n' +
+    'manifests.yaml_stream(["a: b", {"a: b" = 1}, "it\'s", {"it\'s" = 2}, {"null" = 3}, "http://x", {"-x" = 4}])'
+  const result = Kcl.run(code)
+  t.deepEqual(
+    result.map((doc) => doc.yamlString),
+    ["'a: b'", "'a: b': 1", "it's", "it's: 2", "'null': 3", 'http://x', "'-x': 4"],
+  )
+  t.deepEqual(
+    result.map((doc) => doc.value),
+    [undefined, { 'a: b': 1 }, undefined, { "it's": 2 }, { null: 3 }, undefined, { '-x': 4 }],
+  )
+})
+
+test('a single-document stream keeps its scalar value', (t) => {
+  // With one document the JSON result holds that document, whatever its type.
+  const result = Kcl.run('import manifests\nmanifests.yaml_stream(["only"])')
+  t.is(result.length, 1)
+  t.is(result.first().value, 'only')
+  t.is(result.first().yamlString, 'only')
+})
+
 test('splitDocuments mirrors kcl-go SplitDocuments semantics', (t) => {
   t.deepEqual(splitDocuments('a: 1\n---\nb: 2\n'), ['a: 1', 'b: 2'])
   t.deepEqual(splitDocuments('a: 1\n--- \nc: 3'), ['a: 1', 'c: 3'])

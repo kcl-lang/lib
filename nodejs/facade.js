@@ -295,6 +295,43 @@ function parseJsonStream(json) {
   return { values, lines }
 }
 
+// A quoted mapping key at the start of a line: 'key': or "key":
+const QUOTED_KEY = /^(?:'(?:[^']|'')*'|"(?:[^"\\]|\\.)*")[ \t]*:(?:[ \t]|$)/
+
+// Whether a YAML document emitted by the runtime is a mapping, judged from
+// its first line: `{}`, or a `key:` line whose key is plain or quoted.
+// Lists start with `- ` or `[`, block strings with `|` or `>`, and a scalar
+// document never holds an unquoted `: ` or a trailing `:`.
+function isMappingDocument(document) {
+  const first = document.split('\n').find((text) => text.trim() !== '') || ''
+  const line = first.endsWith('\r') ? first.slice(0, -1) : first
+  if (line.startsWith('{')) {
+    return true
+  }
+  if (line === '-' || line.startsWith('- ') || /^[[|>]/.test(line)) {
+    return false
+  }
+  if (line.startsWith("'") || line.startsWith('"')) {
+    return QUOTED_KEY.test(line)
+  }
+  return /:(?:[ \t]|$)/.test(line)
+}
+
+// Map each YAML document to the index of its JSON stream value, or -1 when
+// it has none. The runtime's JSON stream only carries the mapping documents
+// of a `manifests.yaml_stream`: lists, scalars and None are left out. So
+// the two are paired by position only when their lengths agree. Otherwise
+// the mapping documents take the values in order, and if their count does
+// not match no document gets a value, rather than another document's.
+function jsonIndexes(documents, valueCount) {
+  if (documents.length === valueCount) {
+    return documents.map((_, i) => i)
+  }
+  let next = 0
+  const indexes = documents.map((document) => (isMappingDocument(document) ? next++ : -1))
+  return next === valueCount ? indexes : documents.map(() => -1)
+}
+
 function typeNameOf(value) {
   if (value === undefined) {
     return 'no parsed value'
@@ -309,7 +346,8 @@ function typeNameOf(value) {
 }
 
 const NO_JSON_HINT =
-  'the runtime emitted YAML only (format "yaml"); value access requires the JSON result — ' +
+  'the runtime emitted no JSON for this document (format "yaml", or a list, scalar or None ' +
+  'document of a manifests.yaml_stream); value access requires the JSON result — ' +
   'drop `format: "yaml"` from the options or read `yamlString` instead'
 
 /** One evaluated configuration document. */
@@ -442,7 +480,7 @@ class KclResultList extends Array {
 }
 
 // Port of kcl-go's ExecResultToKCLResult: raise err_message, pair YAML
-// documents (split on "---") with the JSON stream values by position.
+// documents (split on "---") with the JSON stream values (see jsonIndexes).
 function wrapResult(resp) {
   if (resp.errMessage) {
     throw new KclError(resp.errMessage)
@@ -454,17 +492,18 @@ function wrapResult(resp) {
   }
   const documents = splitDocuments(yamlResult)
   const { values, lines } = parseJsonStream(jsonResult)
-  const count = Math.max(documents.length, values.length)
-  const results = []
-  for (let i = 0; i < count; i++) {
-    const document = i < documents.length ? documents[i] : ''
-    if (document.trim() === '' && i >= values.length) {
-      continue
-    }
-    const value = i < values.length ? values[i] : undefined
-    const jsonDocument = i < lines.length ? lines[i] : undefined
-    results.push(new KclResult(value, document, jsonDocument))
+  if (documents.length === 0) {
+    // JSON-only run (format "json"): one result per JSON value.
+    return new KclResultList(
+      values.map((value, i) => new KclResult(value, '', lines[i])),
+      resp,
+    )
   }
+  const indexes = jsonIndexes(documents, values.length)
+  const results = documents.map((document, i) => {
+    const j = indexes[i]
+    return j < 0 ? new KclResult(undefined, document, undefined) : new KclResult(values[j], document, lines[j])
+  })
   return new KclResultList(results, resp)
 }
 
