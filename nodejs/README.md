@@ -37,6 +37,11 @@ const fromFiles = Kcl.runFiles(["main.k"], {
   settings: "kcl.yaml",
   overrides: ["replicas = 3"],
 });
+
+// option("key") values, the `-D key=value` flag
+const configured = Kcl.runFiles("main.k", {
+  args: { env: "prod", replicas: 3 },
+});
 ```
 
 `Kcl.run` / `Kcl.runFiles` are synchronous and throw `KclError` on failure
@@ -45,6 +50,15 @@ const fromFiles = Kcl.runFiles(["main.k"], {
 `jsonString`; `KclResultList` is array-like with `first()` / `last()`.
 Settings files are resolved by the native `loadSettingsFiles` RPC — no YAML
 parser is bundled.
+
+`args` takes a name-to-value object or native `{ name, value }` entries. The
+runtime decodes each value like the CLI's `-D` flag (`"3"` becomes an int), and
+non-string values in the object form are JSON-encoded first, so numbers, booleans
+and lists keep their type. Explicit `args` win over the settings file's
+`kcl_options` for the same key. `printOverrideAst: true` also writes the
+`overrides` back into the source files, and `sourcemapOutput: path` requests a
+Source Map v3 document for the generated YAML, read with
+`KclResultList.getSourcemap()`. See `facade.d.ts` for every option.
 
 ## Developing
 

@@ -56,6 +56,23 @@ export interface KclOptions {
    */
   externalPkgs?: Array<{ pkgName: string; pkgPath: string }> | Record<string, string>
   /**
+   * Values read by `option("key")` (the `-D key=value` flag), either native
+   * `{ name, value }` entries or a plain name-to-value object. The runtime
+   * decodes each value like the CLI does, so `"3"` arrives as an int; in the
+   * object form non-string values are JSON-encoded first (`{ replicas: 3,
+   * tags: ["a"] }`). Appended after the settings file's `kcl_options`, so an
+   * explicit value wins for its key.
+   */
+  args?: Array<{ name: string; value: string }> | Record<string, unknown>
+  /** Also write the `overrides` back into the KCL source files (kcl-go `WithPrintOverridesAST`). */
+  printOverrideAst?: boolean
+  /**
+   * Request a Source Map v3 document for the generated YAML, read through
+   * {@link KclResultList.getSourcemap}. The path is recorded as the map's
+   * `file` entry (kcl-go `WithSourcemapOutput`).
+   */
+  sourcemapOutput?: string
+  /**
    * `kcl.yaml` settings file path(s). Resolved through the native
    * `loadSettingsFiles` RPC (no YAML parsing in JS); the parsed values form
    * the base and explicit option keys win. When `code` is passed to
@@ -112,6 +129,8 @@ export class KclResultList extends Array<KclResult> {
   getRawYamlResult(): string
   /** Log output produced by the run, if any. */
   readonly logMessage: string
+  /** The Source Map v3 document for the generated YAML ("" unless the run set `sourcemapOutput`). */
+  getSourcemap(): string
 }
 
 /** High-level KCL facade. */

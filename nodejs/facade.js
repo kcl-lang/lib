@@ -76,6 +76,46 @@ function normalizeExternalPkgs(value) {
   throw new KclError('options.externalPkgs must be an array of { pkgName, pkgPath } or a name-to-path object')
 }
 
+// `option("key")` values (the `-D key=value` flag). The runtime decodes each
+// value string like the CLI does: valid JSON becomes the matching KCL value
+// ("3" -> int, "[1]" -> list, "null" -> None), anything else stays a string.
+// The object form therefore JSON-encodes its non-string values so they arrive
+// with their type; strings are passed through as they are.
+function argValue(name, value) {
+  if (typeof value === 'string') {
+    return value
+  }
+  let encoded
+  try {
+    encoded = JSON.stringify(value)
+  } catch (err) {
+    throw new KclError(`options.args.${name} could not be encoded as JSON: ${err.message}`, err)
+  }
+  if (encoded === undefined) {
+    throw new KclError(`options.args.${name} must be a string or a JSON-serializable value`)
+  }
+  return encoded
+}
+
+function normalizeArgs(value) {
+  if (Array.isArray(value)) {
+    for (const arg of value) {
+      if (!arg || typeof arg.name !== 'string' || typeof arg.value !== 'string') {
+        throw new KclError('options.args entries must be { name, value } objects with string values')
+      }
+    }
+    return value.map((arg) => ({ name: arg.name, value: arg.value }))
+  }
+  if (value && typeof value === 'object') {
+    // Convenience form: a plain { name: value } map. Keys set to `undefined`
+    // are treated as absent, like every other option.
+    return Object.keys(value)
+      .filter((name) => value[name] !== undefined)
+      .map((name) => ({ name, value: argValue(name, value[name]) }))
+  }
+  throw new KclError('options.args must be an array of { name, value } or a name-to-value object')
+}
+
 // Base bag populated from the settings RPC, then overlaid with explicit
 // options. Mirrors kcl-go's `Option.Merge` semantics: repeated fields append,
 // explicit scalars overwrite (last wins). Unlike kcl-go, JavaScript options
@@ -97,8 +137,10 @@ function emptyBase() {
     showHidden: undefined,
     includeSchemaTypePath: undefined,
     fastEval: undefined,
+    printOverrideAst: undefined,
     errorFormat: undefined,
     format: undefined,
+    sourcemapOutput: undefined,
   }
 }
 
@@ -196,10 +238,19 @@ function overlayOptions(base, options, paths, sources) {
   if (options.externalPkgs !== undefined) {
     base.externalPkgs.push(...normalizeExternalPkgs(options.externalPkgs))
   }
+  if (options.args !== undefined) {
+    // Appended after the settings file's kcl_options. The runtime keeps the
+    // last value of a repeated name, so an explicit value wins for its key
+    // while the file's other keys still apply.
+    base.args.push(...normalizeArgs(options.args))
+  }
   for (const key of BOOLEAN_OPTION_KEYS) {
     if (options[key] !== undefined) {
       base[key] = Boolean(options[key])
     }
+  }
+  if (options.printOverrideAst !== undefined) {
+    base.printOverrideAst = Boolean(options.printOverrideAst)
   }
   if (options.verbose !== undefined) {
     base.verbose = Number(options.verbose)
@@ -213,6 +264,9 @@ function overlayOptions(base, options, paths, sources) {
   if (options.format !== undefined) {
     base.format = String(options.format)
   }
+  if (options.sourcemapOutput !== undefined) {
+    base.sourcemapOutput = String(options.sourcemapOutput)
+  }
 }
 
 function materialize(base) {
@@ -223,7 +277,7 @@ function materialize(base) {
     base.args.length > 0 ? base.args : null,
     base.overrides.length > 0 ? base.overrides : null,
     null, // disableYamlResult
-    null, // printOverrideAst
+    base.printOverrideAst !== undefined ? base.printOverrideAst : null,
     base.strictRangeCheck !== undefined ? base.strictRangeCheck : null,
     base.disableNone !== undefined ? base.disableNone : null,
     base.verbose !== undefined ? base.verbose : null,
@@ -237,7 +291,7 @@ function materialize(base) {
     base.fastEval !== undefined ? base.fastEval : null,
     base.errorFormat !== undefined ? base.errorFormat : null,
     base.format !== undefined ? base.format : null,
-    null, // sourcemapOutput
+    base.sourcemapOutput !== undefined ? base.sourcemapOutput : null,
   )
 }
 
@@ -476,6 +530,15 @@ class KclResultList extends Array {
   get logMessage() {
     const raw = rawResults.get(this)
     return raw ? raw.logMessage : ''
+  }
+
+  /**
+   * The Source Map v3 document for the generated YAML ("" unless the run set
+   * `sourcemapOutput`). Mirrors kcl-go's `KCLResultList.GetSourcemap`.
+   */
+  getSourcemap() {
+    const raw = rawResults.get(this)
+    return raw && raw.sourcemap ? raw.sourcemap : ''
   }
 }
 

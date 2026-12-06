@@ -1,3 +1,5 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -84,6 +86,36 @@ test('externalPkgs accepts the native { pkgName, pkgPath } entry form', (t) => {
   t.is(result.first().get('a'), 42)
 })
 
+const optionCode = [
+  'env = option("env")',
+  'replicas = option("replicas")',
+  'tags = option("tags")',
+  'enabled = option("enabled")',
+].join('\n')
+
+test('args feed option() values, typed through JSON in the object form', (t) => {
+  const args = { env: 'prod', replicas: 3, tags: ['a', 'b'], enabled: true }
+  t.deepEqual(Kcl.run(optionCode, { args }).first().toMap(), args)
+  // Strings are decoded like `kcl run -D`: "3" is an int, not a string.
+  const decoded = Kcl.run('replicas = option("replicas")', { args: { replicas: '3' } })
+  t.is(decoded.first().get('replicas'), 3)
+  // Keys set to undefined are left out, like any other undefined option.
+  const defaulted = Kcl.run('env = option("env", default="dev")', { args: { env: undefined } })
+  t.is(defaulted.first().get('env'), 'dev')
+})
+
+test('args accepts the native { name, value } entry form', (t) => {
+  const result = Kcl.run(optionCode, {
+    args: [
+      { name: 'env', value: 'prod' },
+      { name: 'replicas', value: '2' },
+    ],
+  })
+  t.is(result.first().get('env'), 'prod')
+  t.is(result.first().get('replicas'), 2)
+  t.is(result.first().get('tags'), null)
+})
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -111,6 +143,10 @@ test('invalid option shapes throw KclError', (t) => {
   t.throws(() => Kcl.run('a = 1', { overrides: 'not-an-array' }), { instanceOf: KclError })
   t.throws(() => Kcl.run('a = 1', { settings: [] }), { instanceOf: KclError })
   t.throws(() => Kcl.runFiles('x.k', null), { instanceOf: KclError })
+  t.throws(() => Kcl.run('a = 1', { args: 'env=prod' }), { instanceOf: KclError })
+  t.throws(() => Kcl.run('a = 1', { args: [{ name: 'replicas', value: 3 }] }), { instanceOf: KclError })
+  t.throws(() => Kcl.run('a = 1', { args: { big: 1n } }), { instanceOf: KclError })
+  t.throws(() => Kcl.run('a = 1', { args: { fn: () => 1 } }), { instanceOf: KclError })
 })
 
 // ---------------------------------------------------------------------------
@@ -156,6 +192,53 @@ test('explicit options win over the settings file', (t) => {
   })
   t.is(overridden.first().get('app.name'), 'from-settings')
   t.is(overridden.first().get('app.replicas'), 7)
+})
+
+test('explicit args win over the settings kcl_options for the same key only', (t) => {
+  const result = Kcl.runFiles([], { settings: settingsYaml, workDir: fixtureDir, args: { env: 'staging' } })
+  t.is(result.first().get('app.env'), 'staging')
+  // `replicas` still comes from the settings file's kcl_options.
+  t.is(result.first().get('app.replicas'), 3)
+})
+
+// ---------------------------------------------------------------------------
+// printOverrideAst / sourcemapOutput
+// ---------------------------------------------------------------------------
+
+function scratchDir(t) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'kcl-facade-'))
+  t.teardown(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+test('printOverrideAst writes the overrides back to the source file', (t) => {
+  const file = path.join(scratchDir(t), 'main.k')
+  const source = 'schema A:\n    name: str\n\na = A {name = "x"}\n'
+  writeFileSync(file, source)
+
+  const applied = Kcl.runFiles(file, { overrides: ['a.name="y"'] })
+  t.is(applied.first().get('a.name'), 'y')
+  t.is(readFileSync(file, 'utf8'), source)
+
+  const printed = Kcl.runFiles(file, { overrides: ['a.name="y"'], printOverrideAst: true })
+  t.is(printed.first().get('a.name'), 'y')
+  t.true(readFileSync(file, 'utf8').includes('a = A {name = "y"}'))
+})
+
+test('sourcemapOutput exposes the source map through getSourcemap', (t) => {
+  const dir = scratchDir(t)
+  const file = path.join(dir, 'main.k')
+  writeFileSync(file, 'a = 1\nb = {c = 2}\n')
+  t.is(Kcl.runFiles(file).getSourcemap(), '')
+
+  const mapPath = path.join(dir, 'main.k.map')
+  const result = Kcl.runFiles(file, { sourcemapOutput: mapPath })
+  t.deepEqual(result.first().toMap(), { a: 1, b: { c: 2 } })
+  const sourcemap = JSON.parse(result.getSourcemap())
+  t.is(sourcemap.version, 3)
+  t.is(sourcemap.file, mapPath)
+  t.true(sourcemap.sources.some((source) => source.endsWith('main.k')))
+  t.true(sourcemap.mappings.length > 0)
 })
 
 // ---------------------------------------------------------------------------
