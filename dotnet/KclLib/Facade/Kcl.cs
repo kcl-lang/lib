@@ -88,7 +88,8 @@ public static class Kcl
     /// <see cref="KclException"/>, then split the YAML output on
     /// <c>---</c> document separators and pair each document with the
     /// corresponding <c>json_result</c> line (falling back to the YAML
-    /// fallback reader when the runtime only emitted YAML).
+    /// fallback reader when the runtime only emitted YAML). The requested
+    /// source map, if any, is kept for <see cref="KclResultList.GetSourcemap"/>.
     /// </summary>
     internal static KclResultList ExecResultToKclResult(ExecProgramResult resp, TextWriter? logger)
     {
@@ -103,9 +104,10 @@ public static class Kcl
 
         var yamlResult = resp.YamlResult ?? "";
         var jsonResult = resp.JsonResult ?? "";
+        var sourcemap = resp.Sourcemap ?? "";
         if (string.IsNullOrWhiteSpace(yamlResult) && string.IsNullOrWhiteSpace(jsonResult))
         {
-            return new KclResultList(Array.Empty<KclResult>(), jsonResult, yamlResult);
+            return new KclResultList(Array.Empty<KclResult>(), jsonResult, yamlResult, sourcemap);
         }
 
         var documents = SplitDocuments(yamlResult);
@@ -135,7 +137,7 @@ public static class Kcl
             }
             results.Add(new KclResult(value, yamlDoc, jsonDoc));
         }
-        return new KclResultList(results, jsonResult, yamlResult);
+        return new KclResultList(results, jsonResult, yamlResult, sourcemap);
     }
 
     /// <summary>

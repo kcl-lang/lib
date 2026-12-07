@@ -48,6 +48,16 @@ public static class KclOptions
         return new DelegateOption(bag => bag.Overrides.AddRange(overrides));
     }
 
+    /// <summary>
+    /// Toggle <c>print_override_ast</c>: besides evaluating with the
+    /// <see cref="WithOverrides(string[])"/> specs applied, write them back
+    /// to the KCL source files. Mirrors kcl-go's <c>WithPrintOverridesAST</c>.
+    /// </summary>
+    public static KclOption WithPrintOverridesAST(bool printOverrideAst)
+    {
+        return new DelegateOption(bag => bag.PrintOverrideAst = printOverrideAst);
+    }
+
     /// <summary>Append path selectors (<c>-S path.to.field</c>).</summary>
     public static KclOption WithSelectors(params string[] selectors)
     {
@@ -88,6 +98,12 @@ public static class KclOptions
     public static KclOption WithStrictRangeCheck(bool strictRangeCheck)
     {
         return new DelegateOption(bag => bag.StrictRangeCheck = strictRangeCheck);
+    }
+
+    /// <summary>Toggle <c>fast_eval</c>, the runtime's fast evaluation mode.</summary>
+    public static KclOption WithFastEval(bool fastEval)
+    {
+        return new DelegateOption(bag => bag.FastEval = fastEval);
     }
 
     /// <summary>Set the verbose level (positive integers only; 0 leaves the runtime default).</summary>
@@ -132,6 +148,19 @@ public static class KclOptions
     public static KclOption WithFormat(string format)
     {
         return new DelegateOption(bag => bag.Format = format);
+    }
+
+    /// <summary>
+    /// Request a Source Map v3 document that maps the generated YAML back to
+    /// the KCL source locations, mirroring kcl-go's <c>WithSourcemapOutput</c>.
+    /// Read it with <see cref="KclResultList.GetSourcemap"/>. The runtime
+    /// records <paramref name="path"/> as the map's <c>file</c> entry and
+    /// writes no file. The map covers the YAML output, so a run with
+    /// <c>WithFormat("json")</c> returns none.
+    /// </summary>
+    public static KclOption WithSourcemapOutput(string path)
+    {
+        return new DelegateOption(bag => bag.SourcemapOutput = path);
     }
 
     /// <summary>
