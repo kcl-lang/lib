@@ -50,6 +50,20 @@ class KclOptions {
   /// the settings RPC's own default of `.`.
   final String? workDir;
 
+  /// `option()` values, the `-D name=value` flag, e.g.
+  /// `{'env': 'prod', 'replicas': 3}`.
+  ///
+  /// The runtime decodes each value the way the CLI does: valid JSON becomes
+  /// the matching KCL value (`'3'` is an int, `'null'` is `None`) and anything
+  /// else stays a string. A [String] is therefore passed through unchanged,
+  /// and any other value is JSON-encoded first, so `int`, `double`, `bool`,
+  /// `null`, `List` and `Map` values keep their type. Appended after the
+  /// `kcl_options` of a settings file; the runtime takes the last value given
+  /// for a name, so an explicit value wins over the file.
+  ///
+  /// An empty name, or a value `jsonEncode` cannot encode, throws [KclError].
+  final Map<String, Object?>? args;
+
   /// `--override` specs, e.g. `['a.b=1', 'c="x"']`. Appended to any overrides
   /// coming from a settings file, in that order.
   final List<String>? overrides;
@@ -67,6 +81,10 @@ class KclOptions {
   final bool? strictRangeCheck;
   final bool? fastEval;
 
+  /// Also writes [overrides] back into the KCL source files they apply to
+  /// (`print_override_ast`, kcl-go's `WithPrintOverridesAST`).
+  final bool? printOverrideAst;
+
   /// Verbosity level (`-v`); `verbose >= 1` prints the execution trace.
   final int? verbose;
 
@@ -80,9 +98,25 @@ class KclOptions {
   /// renderings, which is what makes [KclResult.get] usable.
   final String? format;
 
+  /// Requests a Source Map v3 document mapping the generated YAML back to the
+  /// KCL source (kcl-go's `WithSourcemapOutput`); read it from
+  /// [KclResultList.sourcemap]. The runtime records this path as the map's
+  /// `file` entry and does not write a file.
+  final String? sourcemapOutput;
+
+  /// Receives the runtime's `log_message`, the output of the program's
+  /// `print()` calls (kcl-go's `WithLogger`): `stdout`, a [StringBuffer] or
+  /// any other [StringSink].
+  ///
+  /// It is written before the run's error is raised, so the output printed
+  /// before a failing `assert` or `check` still arrives. It is not called
+  /// when the run printed nothing.
+  final StringSink? logger;
+
   const KclOptions({
     this.settings,
     this.workDir,
+    this.args,
     this.overrides,
     this.selectors,
     this.externalPkgs,
@@ -92,10 +126,13 @@ class KclOptions {
     this.includeSchemaTypePath,
     this.strictRangeCheck,
     this.fastEval,
+    this.printOverrideAst,
     this.verbose,
     this.debug,
     this.errorFormat,
     this.format,
+    this.sourcemapOutput,
+    this.logger,
   });
 
   /// The external packages in the convenience `-E name=path` map form.
@@ -147,16 +184,19 @@ class _Base {
   bool? includeSchemaTypePath;
   bool? strictRangeCheck;
   bool? fastEval;
+  bool? printOverrideAst;
   int? verbose;
   int? debug;
   String? errorFormat;
   String? format;
+  String? sourcemapOutput;
 
   ExecProgramArgs materialize() => ExecProgramArgs(
         kFilenameList: paths,
         kCodeList: sources,
         args: args,
         overrides: overrides,
+        printOverrideAst: printOverrideAst,
         externalPkgs: externalPkgs,
         workDir: workDir ?? '',
         strictRangeCheck: strictRangeCheck,
@@ -170,6 +210,8 @@ class _Base {
         fastEval: fastEval,
         errorFormat: errorFormat ?? '',
         format: format ?? '',
+        // proto3 `optional`: left unset (no source map) unless requested.
+        sourcemapOutput: sourcemapOutput,
       );
 }
 
@@ -178,6 +220,7 @@ class _Base {
 /// non-null ones are assigned.
 void _overlayOptions(_Base base, KclOptions opts) {
   if (opts.workDir != null) base.workDir = opts.workDir;
+  if (opts.args != null) base.args.addAll(_normalizeArgs(opts.args!));
   if (opts.overrides != null) base.overrides.addAll(opts.overrides!);
   if (opts.selectors != null) base.selectors.addAll(opts.selectors!);
   if (opts.externalPkgs != null) {
@@ -193,10 +236,38 @@ void _overlayOptions(_Base base, KclOptions opts) {
     base.strictRangeCheck = opts.strictRangeCheck;
   }
   if (opts.fastEval != null) base.fastEval = opts.fastEval;
+  if (opts.printOverrideAst != null) {
+    base.printOverrideAst = opts.printOverrideAst;
+  }
   if (opts.verbose != null) base.verbose = opts.verbose;
   if (opts.debug != null) base.debug = opts.debug;
   if (opts.errorFormat != null) base.errorFormat = opts.errorFormat;
   if (opts.format != null) base.format = opts.format;
+  if (opts.sourcemapOutput != null) {
+    base.sourcemapOutput = opts.sourcemapOutput;
+  }
+}
+
+/// Turns [KclOptions.args] into the proto `Argument` list, in map order.
+///
+/// The runtime decodes every value like the CLI's `-D` flag: valid JSON
+/// becomes the matching KCL value, anything else stays a string. Strings are
+/// passed through as they are; every other value is JSON-encoded so it
+/// arrives with its type.
+List<Argument> _normalizeArgs(Map<String, Object?> args) {
+  return args.entries.map((e) {
+    if (e.key.isEmpty) {
+      throw KclError('options.args names must be non-empty strings');
+    }
+    final value = e.value;
+    if (value is String) return Argument(name: e.key, value: value);
+    try {
+      return Argument(name: e.key, value: jsonEncode(value));
+    } on JsonUnsupportedObjectError catch (err) {
+      throw KclError(
+          'options.args.${e.key} could not be encoded as JSON: $err');
+    }
+  }).toList();
 }
 
 /// Copy a [LoadSettingsFilesResult] onto the base bag.
@@ -434,6 +505,11 @@ class KclResultList extends UnmodifiableListView<KclResult> {
   /// Log output produced by the run (`''` when absent).
   String get logMessage => _raw?.logMessage ?? '';
 
+  /// The Source Map v3 document requested with [KclOptions.sourcemapOutput]
+  /// (`''` when none was requested), mirroring kcl-go's
+  /// `KCLResultList.GetSourcemap`.
+  String get sourcemap => _raw?.sourcemap ?? '';
+
   @override
   String toString() => 'KclResultList(${super.join(', ')})';
 }
@@ -510,7 +586,14 @@ KclResultList _runInternal(List<String> sources, List<String> paths,
     throw KclError('kcl.run: no KCL file or code');
   }
 
-  return _wrapResult(execProgram(base.materialize()));
+  final resp = execProgram(base.materialize());
+  // As in kcl-go's `ExecResultToKCLResult`, the log goes out before
+  // `err_message` is raised, so a failing run keeps its `print()` output.
+  final logger = opts.logger;
+  if (logger != null && resp.logMessage.isNotEmpty) {
+    logger.write(resp.logMessage);
+  }
+  return _wrapResult(resp);
 }
 
 /// Evaluates in-memory KCL `code` and returns the parsed documents.
