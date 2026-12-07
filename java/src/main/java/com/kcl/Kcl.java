@@ -278,9 +278,10 @@ public final class Kcl {
      *
      * <p>
      * The values come from the runtime JSON stream when it lines up with the documents. In a multi-document run the
-     * stream only carries the mapping documents: {@code None}, lists and scalars of a {@code manifests.yaml_stream}
-     * appear in {@code yaml_result} alone. So the values are paired with the documents by position only when their
-     * counts agree; otherwise every document is decoded from its own YAML, as kcl-go does for all documents.
+     * stream only carries mappings: one for each mapping document and one for each mapping inside a list document,
+     * while {@code None}, lists and scalars of a {@code manifests.yaml_stream} appear in {@code yaml_result} alone. So
+     * the values are paired with the documents by position only when they line up (see {@link #pairsByPosition});
+     * otherwise every document is decoded from its own YAML, as kcl-go does for all documents.
      */
     static KCLResultList execResultToKCLResult(ExecProgramResult resp) {
         if (resp.getErrMessage() != null && !resp.getErrMessage().isEmpty()) {
@@ -303,7 +304,7 @@ public final class Kcl {
             for (Object value : values) {
                 results.add(new KCLResult(value, null));
             }
-        } else if (documents.size() == values.size()) {
+        } else if (pairsByPosition(documents, values)) {
             for (int i = 0; i < documents.size(); i++) {
                 results.add(new KCLResult(values.get(i), documents.get(i)));
             }
@@ -313,6 +314,35 @@ public final class Kcl {
             }
         }
         return new KCLResultList(results, json, yaml, resp.getSourcemap());
+    }
+
+    /**
+     * Whether the JSON stream values belong to the documents at the same positions: their counts agree and no list
+     * document is paired with anything but a list. The stream of a {@code manifests.yaml_stream} holds the mappings
+     * found inside a list document, but never the list itself, so with a list of mappings in the stream the counts can
+     * agree while a document is paired with another one's value.
+     */
+    private static boolean pairsByPosition(List<String> documents, List<Object> values) {
+        if (documents.size() != values.size()) {
+            return false;
+        }
+        for (int i = 0; i < documents.size(); i++) {
+            if (isListDocument(documents.get(i)) && !(values.get(i) instanceof List)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Whether a YAML document emitted by the runtime is a list: its first line opens a block or flow sequence. */
+    private static boolean isListDocument(String document) {
+        for (String rawLine : document.split("\n")) {
+            String line = stripCarriageReturn(rawLine);
+            if (!line.trim().isEmpty()) {
+                return line.equals("-") || line.startsWith("- ") || line.startsWith("[");
+            }
+        }
+        return false;
     }
 
     /**

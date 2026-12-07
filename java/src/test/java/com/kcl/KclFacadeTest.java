@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -88,6 +89,27 @@ public class KclFacadeTest {
         Assert.assertEquals(2, scalarFirst.size());
         Assert.assertEquals(1, scalarFirst.get(0).getValue());
         Assert.assertEquals(Optional.of(1), scalarFirst.get(1).getInt("a"));
+    }
+
+    @Test
+    public void testRunStreamListsHoldingMappings() {
+        // The JSON stream also holds each mapping found inside a list
+        // document, but not the list itself, so the counts can agree while a
+        // document is paired with another one's value.
+        KCLResultList result = Kcl.run("import manifests\nmanifests.yaml_stream([[{a = 1}], {b = 2}])");
+        Assert.assertEquals(2, result.size());
+        Assert.assertEquals(Collections.singletonList(Collections.singletonMap("a", 1)), result.get(0).toList());
+        Assert.assertEquals(Optional.of(2), result.get(1).getInt("b"));
+
+        // a lone list document holding a mapping
+        KCLResultList single = Kcl.run("import manifests\nmanifests.yaml_stream([[1, {a = 1}]])");
+        Assert.assertEquals(1, single.size());
+        Assert.assertEquals(Arrays.asList(1, Collections.singletonMap("a", 1)), single.get(0).toList());
+
+        // a list picked with a path selector is the JSON result itself
+        KCLResultList selected = Kcl.run("a = [1, {b = 2}]", Kcl.withSelectors("a"));
+        Assert.assertEquals(1, selected.size());
+        Assert.assertEquals(Arrays.asList(1, Collections.singletonMap("b", 2)), selected.get(0).toList());
     }
 
     @Test

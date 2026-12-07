@@ -90,6 +90,27 @@ class KclFacadeTest {
     }
 
     @Test
+    fun testRunStreamListsHoldingMappings() {
+        // The JSON stream also holds each mapping found inside a list
+        // document, but not the list itself, so the counts can agree while a
+        // document is paired with another one's value.
+        val result = Kcl.run("import manifests\nmanifests.yaml_stream([[{a = 1}], {b = 2}])")
+        assertEquals(2, result.size)
+        assertEquals(listOf(mapOf("a" to 1)), result[0].toList())
+        assertEquals(2, result[1].getInt("b"))
+
+        // a lone list document holding a mapping
+        val single = Kcl.run("import manifests\nmanifests.yaml_stream([[1, {a = 1}]])")
+        assertEquals(1, single.size)
+        assertEquals(listOf(1, mapOf("a" to 1)), single[0].toList())
+
+        // a list picked with a path selector is the JSON result itself
+        val selected = Kcl.run("a = [1, {b = 2}]", Kcl.withSelectors("a"))
+        assertEquals(1, selected.size)
+        assertEquals(listOf(1, mapOf("b" to 2)), selected[0].toList())
+    }
+
+    @Test
     fun testRunFiles() {
         val result = Kcl.runFiles("./src/test_data/schema.k")
         assertEquals(2, result.first()!!.getInt("app.replicas"))
