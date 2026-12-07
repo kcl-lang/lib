@@ -123,6 +123,34 @@ object Kcl {
     /** Toggle `strict_range_check`; only `true` takes effect. */
     fun withStrictRangeCheck(strict: Boolean): KclOption = KclOption { it.strictRangeCheck = strict }
 
+    /**
+     * Toggle `print_override_ast`: also write the [withOverrides] specs back
+     * to the source files (kcl-go `WithPrintOverridesAST`); only `true`
+     * takes effect.
+     */
+    fun withPrintOverridesAST(printOverridesAST: Boolean): KclOption =
+        KclOption { it.printOverrideAst = printOverridesAST }
+
+    /** Toggle `fast_eval`, the fast evaluation mode; only `true` takes effect. */
+    fun withFastEval(fastEval: Boolean): KclOption = KclOption { it.fastEval = fastEval }
+
+    /**
+     * Request a Source Map v3 document mapping the YAML output back to the
+     * KCL source (kcl-go `WithSourcemapOutput`). The document is returned in
+     * [KCLResultList.sourcemap]; [path] is recorded as its `file` entry, and
+     * no file is written.
+     */
+    fun withSourcemapOutput(path: String): KclOption = KclOption { it.sourcemapOutput = path }
+
+    /**
+     * Write the runtime's `log_message`, the output of `print()`, to
+     * [logger] (kcl-go `WithLogger`). Any [Appendable] works, such as
+     * `System.out`, a [java.io.Writer] or a [StringBuilder]. The output is
+     * written before an evaluation error is raised, so it is kept for failed
+     * runs too. A failed write raises [KclException].
+     */
+    fun withLogger(logger: Appendable): KclOption = KclOption { it.logger = logger }
+
     /** Attach external packages (the `-E` flag) as package name to path entries. */
     fun withExternalPkgs(nameToPath: Map<String, String>): KclOption = KclOption { bag ->
         bag.externalPkgs += nameToPath.map { (name, path) ->
@@ -165,7 +193,23 @@ object Kcl {
         } catch (e: Exception) {
             throw KclException(e.message ?: "kcl exec failed", e)
         }
+        writeLogMessage(bag.logger, resp.logMessage)
         return execResultToKCLResult(resp)
+    }
+
+    /**
+     * Write `log_message` to the logger before `err_message` is checked, as
+     * kcl-go's `ExecResultToKCLResult` does.
+     */
+    private fun writeLogMessage(logger: Appendable?, logMessage: String) {
+        if (logger == null || logMessage.isEmpty()) {
+            return
+        }
+        try {
+            logger.append(logMessage)
+        } catch (e: IOException) {
+            throw KclException("failed to write the KCL log message: ${e.message}", e)
+        }
     }
 
     /**
@@ -182,7 +226,7 @@ object Kcl {
         val json = resp.jsonResult
         val yaml = resp.yamlResult
         if (json.isBlank()) {
-            return KCLResultList(emptyList(), json, yaml)
+            return KCLResultList(emptyList(), json, yaml, resp.sourcemap)
         }
         val documents = splitDocuments(yaml)
         val values = parseJsonStream(json)
@@ -195,7 +239,7 @@ object Kcl {
             val value = values.getOrNull(i) ?: parseYamlDocument(document)
             KCLResult(value, document)
         }
-        return KCLResultList(results, json, yaml)
+        return KCLResultList(results, json, yaml, resp.sourcemap)
     }
 
     /**

@@ -9,6 +9,10 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
 
 /**
  * Tests for the high-level [Kcl] facade: inline code runs, file runs,
@@ -190,6 +194,103 @@ class KclFacadeTest {
     fun testArgsOption() {
         val result = Kcl.run("name = option(\"env\")", Kcl.withArgs(mapOf("env" to "staging")))
         assertEquals("staging", result.first()!!.getString("name"))
+    }
+
+    @Test
+    fun testLoggerReceivesPrintOutput() {
+        val log = StringBuilder()
+        val result = Kcl.run("print(\"hello\")\na = 1", Kcl.withLogger(log))
+        assertEquals("hello\n", log.toString())
+        assertEquals(1, result.first()!!.getInt("a"))
+
+        // the output is written before the evaluation error is raised
+        val failedLog = StringBuilder()
+        assertThrows(KclException::class.java) {
+            Kcl.run("print(\"before\")\nassert False", Kcl.withLogger(failedLog))
+        }
+        assertEquals("before\n", failedLog.toString())
+
+        // a logger that cannot be written to fails the run
+        val broken = object : Appendable {
+            override fun append(csq: CharSequence?): Appendable = throw IOException("disk full")
+            override fun append(csq: CharSequence?, start: Int, end: Int): Appendable =
+                throw IOException("disk full")
+            override fun append(c: Char): Appendable = throw IOException("disk full")
+        }
+        val err = assertThrows(KclException::class.java) {
+            Kcl.run("print(\"x\")", Kcl.withLogger(broken))
+        }
+        assertTrue(err.message!!.contains("disk full"))
+        // without print() output the logger is not called
+        assertEquals(1, Kcl.run("a = 1", Kcl.withLogger(broken)).first()!!.getInt("a"))
+
+        // the DSL sets the same field
+        val dslLog = StringBuilder()
+        Kcl.run("print(\"dsl\")") { logger = dslLog }
+        assertEquals("dsl\n", dslLog.toString())
+    }
+
+    @Test
+    fun testPrintOverridesASTWritesOverridesBack(@TempDir tmp: Path) {
+        val main = tmp.resolve("main.k")
+        Files.write(main, "a = 1\n".toByteArray())
+
+        val plain = Kcl.runFiles(main.toString(), Kcl.withOverrides("a=2"))
+        assertEquals(2, plain.first()!!.getInt("a"))
+        assertEquals("a = 1\n", String(Files.readAllBytes(main)))
+
+        val printed = Kcl.runFiles(
+            main.toString(),
+            Kcl.withOverrides("a=2"),
+            Kcl.withPrintOverridesAST(true)
+        )
+        assertEquals(2, printed.first()!!.getInt("a"))
+        assertEquals("a = 2\n", String(Files.readAllBytes(main)))
+    }
+
+    @Test
+    fun testSourcemapOutput() {
+        assertEquals("", Kcl.runFiles("./src/test_data/schema.k").sourcemap)
+
+        val result = Kcl.runFiles("./src/test_data/schema.k", Kcl.withSourcemapOutput("schema.k.map"))
+        assertEquals(2, result.first()!!.getInt("app.replicas"))
+        val sourcemap = KclMappers.json.readValue(result.sourcemap, Map::class.java)
+        assertEquals(3, sourcemap["version"])
+        assertEquals("schema.k.map", sourcemap["file"])
+        val sources = sourcemap["sources"] as List<*>
+        assertEquals(1, sources.size)
+        assertTrue(sources[0].toString().endsWith("schema.k"))
+    }
+
+    @Test
+    fun testFastEvalOption() {
+        val result = Kcl.run("a = [i * 2 for i in range(3)]", Kcl.withFastEval(true))
+        assertEquals(listOf(0, 2, 4), result.first()!!.get("a"))
+    }
+
+    @Test
+    fun testRunOptionsReachExecProgramArgs() {
+        val unset = materialize(Kcl.withCode("a = 1"))
+        assertFalse(unset.printOverrideAst)
+        assertFalse(unset.fastEval)
+        assertFalse(unset.hasSourcemapOutput())
+
+        val set = materialize(
+            Kcl.withPrintOverridesAST(true),
+            Kcl.withFastEval(true),
+            Kcl.withSourcemapOutput("first.map"),
+            Kcl.withSourcemapOutput("main.k.map")
+        )
+        assertTrue(set.printOverrideAst)
+        assertTrue(set.fastEval)
+        // the last path wins
+        assertEquals("main.k.map", set.sourcemapOutput)
+    }
+
+    private fun materialize(vararg options: KclOption): ExecProgramArgs {
+        val bag = KclOptionBag()
+        options.forEach { it.apply(bag) }
+        return bag.toExecProgramArgs()
     }
 
     @Test

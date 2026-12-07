@@ -8,17 +8,20 @@ import java.util.Map;
 
 /**
  * Collection of {@link KCLResult} documents produced by a run, mirroring kcl-go's {@code KCLResultList}. The raw
- * runtime outputs ({@code json_result}/{@code yaml_result}) are kept for callers that need the untouched response.
+ * runtime outputs ({@code json_result}/{@code yaml_result}) and the requested source map are kept for callers that need
+ * the untouched response.
  */
 public final class KCLResultList implements Iterable<KCLResult> {
     private final List<KCLResult> results;
     private final String rawJsonResult;
     private final String rawYamlResult;
+    private final String sourcemap;
 
-    KCLResultList(List<KCLResult> results, String rawJsonResult, String rawYamlResult) {
+    KCLResultList(List<KCLResult> results, String rawJsonResult, String rawYamlResult, String sourcemap) {
         this.results = Collections.unmodifiableList(new ArrayList<KCLResult>(results));
         this.rawJsonResult = rawJsonResult == null ? "" : rawJsonResult;
         this.rawYamlResult = rawYamlResult == null ? "" : rawYamlResult;
+        this.sourcemap = sourcemap == null ? "" : sourcemap;
     }
 
     /** Number of documents in the result. */
@@ -90,5 +93,13 @@ public final class KCLResultList implements Iterable<KCLResult> {
     /** The untouched {@code ExecProgramResult.yaml_result} emitted by the runtime. */
     public String getRawYamlResult() {
         return rawYamlResult;
+    }
+
+    /**
+     * The Source Map v3 document requested with {@link Kcl#withSourcemapOutput(String)}, mirroring kcl-go's
+     * {@code KCLResultList.GetSourcemap}; empty when none was requested.
+     */
+    public String getSourcemap() {
+        return sourcemap;
     }
 }
