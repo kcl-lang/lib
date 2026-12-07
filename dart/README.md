@@ -240,6 +240,24 @@ void main() {
     options: const KclOptions(overrides: ['app.replicas=3'], sortKeys: true),
   );
   print(fromFile.first.get('app.replicas'));
+
+  // option() values (the -D flag), print() output and a source map.
+  final log = StringBuffer();
+  final configured = run(
+    r'''
+env = option("env", default="dev")
+replicas = option("replicas")
+print("deploying ${replicas} replicas to ${env}")
+''',
+    options: KclOptions(
+      args: {'env': 'prod', 'replicas': 3},
+      logger: log,
+      sourcemapOutput: 'main.k.map',
+    ),
+  );
+  print(configured.first.get('replicas')); // 3
+  print(log);                  // deploying 3 replicas to prod
+  print(configured.sourcemap); // {"version":3,"file":"main.k.map",...}
 }
 ```
 
@@ -250,9 +268,9 @@ Exported surface:
 | `run(code, {options})` | Evaluate in-memory KCL; returns a `KclResultList`. |
 | `runFiles(paths, {options})` | Evaluate KCL file(s); returns a `KclResultList`. |
 | `Kcl.run` / `Kcl.runFiles` | The same two entry points as statics, for parity with the other bindings. |
-| `KclOptions` | Immutable options value object: `settings`, `workDir`, `overrides`, `selectors`, `externalPkgs`, `disableNone`, `sortKeys`, `showHidden`, `includeSchemaTypePath`, `strictRangeCheck`, `fastEval`, `verbose`, `debug`, `errorFormat`, `format`. |
+| `KclOptions` | Immutable options value object: `settings`, `workDir`, `args`, `overrides`, `selectors`, `externalPkgs`, `disableNone`, `sortKeys`, `showHidden`, `includeSchemaTypePath`, `strictRangeCheck`, `fastEval`, `printOverrideAst`, `verbose`, `debug`, `errorFormat`, `format`, `sourcemapOutput`, `logger`. |
 | `KclResult` | One document: `value`, `yamlString`, `jsonString`, `get(dottedPath)`, `toMap()`, `toList()`. |
-| `KclResultList` | `UnmodifiableListView<KclResult>` plus `rawJsonResult`, `rawYamlResult`, `logMessage`. |
+| `KclResultList` | `UnmodifiableListView<KclResult>` plus `rawJsonResult`, `rawYamlResult`, `logMessage`, `sourcemap`. |
 | `splitDocuments(text)` | Split a YAML stream on `---`; throws `KclError` on a malformed separator. |
 | `parseJsonStream(json)` | Decode the runtime's newline-delimited JSON stream. |
 
@@ -281,6 +299,21 @@ Semantics worth knowing:
   settings file supplied files, the files are dropped — mixing `k_code_list`
   with `k_filename_list` would make the runtime treat the code as replacement
   file content. Everything else from the settings file still applies.
+- **Option values.** `KclOptions.args` feeds `option()` like the
+  `-D name=value` flag. A `String` is passed through unchanged and the runtime
+  decodes it the way the CLI does (`'3'` becomes an int); every other value is
+  JSON-encoded first, so `int`, `double`, `bool`, `null`, `List` and `Map`
+  values keep their type. Explicit `args` win over a settings file's
+  `kcl_options` for the same name.
+- **`print()` output.** `KclOptions.logger` takes any `StringSink` (`stdout`,
+  a `StringBuffer`) and receives the run's `log_message` before an error is
+  raised, so the output of a run that fails on an `assert` or `check` is kept.
+  A successful run also exposes it as `KclResultList.logMessage`.
+- **Overrides and source maps.** `printOverrideAst: true` also writes the
+  `overrides` back into the source files. `sourcemapOutput: path` requests a
+  Source Map v3 document of the generated YAML, read with
+  `KclResultList.sourcemap`; the runtime records `path` as the map's `file`
+  entry and does not write a file.
 - **Errors throw.** Anything the core reports — a parse error, a type error, an
   evaluation error — surfaces as `KclError`, the same exception the typed
   wrappers raise.

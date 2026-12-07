@@ -7,6 +7,7 @@
 // are exercised without touching the native core; the entry points need
 // `libkcl` like the rest of the suite.
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:kcl_lib/kcl_lib.dart';
@@ -159,11 +160,16 @@ void main() {
     test('exposes the raw runtime output', () {
       final list = KclResultList(
         [const KclResult(1, 'a: 1', '1')],
-        ExecProgramResult(yamlResult: 'a: 1', jsonResult: '1', logMessage: 'hi'),
+        ExecProgramResult(
+            yamlResult: 'a: 1',
+            jsonResult: '1',
+            logMessage: 'hi',
+            sourcemap: '{"version":3}'),
       );
       expect(list.rawYamlResult, 'a: 1');
       expect(list.rawJsonResult, '1');
       expect(list.logMessage, 'hi');
+      expect(list.sourcemap, '{"version":3}');
     });
 
     test('raw output defaults to empty without a source result', () {
@@ -171,6 +177,7 @@ void main() {
       expect(list.rawYamlResult, '');
       expect(list.rawJsonResult, '');
       expect(list.logMessage, '');
+      expect(list.sourcemap, '');
     });
 
     test('first and last throw StateError when empty', () {
@@ -457,10 +464,176 @@ void main() {
     });
   });
 
+  group('args', () {
+    test('feed option() values, JSON-encoding the non-strings', () {
+      final results = run(
+        'env = option("env")\nreplicas = option("replicas")\n'
+        'ratio = option("ratio")\nenabled = option("enabled")\n'
+        'tags = option("tags")\nlabels = option("labels")\n'
+        'nothing = option("nothing")',
+        options: const KclOptions(args: {
+          'env': 'prod',
+          'replicas': 3,
+          'ratio': 0.5,
+          'enabled': true,
+          'tags': ['a', 'b'],
+          'labels': {'app': 'web'},
+          'nothing': null,
+        }),
+      );
+      expect(results.first.toMap(), {
+        'env': 'prod',
+        'replicas': 3,
+        'ratio': 0.5,
+        'enabled': true,
+        'tags': ['a', 'b'],
+        'labels': {'app': 'web'},
+        'nothing': null,
+      });
+    });
+
+    test('pass a string through for the runtime to decode, like -D', () {
+      final results = run(
+        'replicas = option("replicas")\nspec = option("spec")',
+        options: const KclOptions(args: {'replicas': '3', 'spec': 'a=b'}),
+      );
+      expect(results.first.get('replicas'), 3);
+      expect(results.first.get('spec'), 'a=b');
+    });
+
+    test('leave the default of an option they do not name', () {
+      final results = run(
+        'env = option("env", default="dev")',
+        options: const KclOptions(args: {'other': 1}),
+      );
+      expect(results.first.get('env'), 'dev');
+    });
+
+    test('win over the settings file kcl_options for the same name only', () {
+      // test_data/settings/kcl.yaml sets the option `key` to `value`.
+      final results = run(
+        'result = option("key")\nother = option("other")',
+        options: KclOptions(
+          settings: '$_testData/settings/kcl.yaml',
+          args: const {'other': 1},
+        ),
+      );
+      expect(results.first.get('result'), 'value');
+      expect(results.first.get('other'), 1);
+
+      final overridden = run(
+        'result = option("key")',
+        options: KclOptions(
+          settings: '$_testData/settings/kcl.yaml',
+          args: const {'key': 'explicit'},
+        ),
+      );
+      expect(overridden.first.get('result'), 'explicit');
+    });
+
+    test('reject an empty name or a value JSON cannot encode', () {
+      expect(() => run('a = 1', options: const KclOptions(args: {'': 1})),
+          throwsA(isA<KclError>()));
+      expect(
+          () => run('a = 1', options: KclOptions(args: {'x': Object()})),
+          throwsA(isA<KclError>()));
+      expect(
+          () => run('a = 1',
+              options: const KclOptions(args: {'x': double.nan})),
+          throwsA(isA<KclError>()));
+    });
+  });
+
+  group('logger', () {
+    test('receives the print() output', () {
+      final log = StringBuffer();
+      final results =
+          run('print("hello")\na = 1', options: KclOptions(logger: log));
+      expect(log.toString(), 'hello\n');
+      expect(results.first.get('a'), 1);
+    });
+
+    test('receives the output printed before a failure', () {
+      final log = StringBuffer();
+      expect(
+        () => run('print("replicas: 3")\nreplicas = 3\nassert replicas < 2',
+            options: KclOptions(logger: log)),
+        throwsA(isA<KclError>()),
+      );
+      expect(log.toString(), 'replicas: 3\n');
+    });
+
+    test('is not called when the run prints nothing', () {
+      final sink = _RecordingSink();
+      run('a = 1', options: KclOptions(logger: sink));
+      expect(sink.calls, isEmpty);
+    });
+  });
+
+  group('printOverrideAst', () {
+    late Directory tmp;
+    setUp(() => tmp = Directory.systemTemp.createTempSync('kcl_facade_'));
+    tearDown(() => tmp.deleteSync(recursive: true));
+
+    test('writes the overrides back into the source file only when set', () {
+      final main = File('${tmp.path}/main.k')..writeAsStringSync('a = 1\n');
+
+      final results = runFiles([main.path],
+          options: const KclOptions(overrides: ['a=2']));
+      expect(results.first.get('a'), 2);
+      expect(main.readAsStringSync(), 'a = 1\n');
+
+      runFiles([main.path],
+          options:
+              const KclOptions(overrides: ['a=2'], printOverrideAst: true));
+      expect(main.readAsStringSync(), 'a = 2\n');
+    });
+  });
+
+  group('sourcemapOutput', () {
+    late Directory tmp;
+    setUp(() => tmp = Directory.systemTemp.createTempSync('kcl_facade_'));
+    tearDown(() => tmp.deleteSync(recursive: true));
+
+    test('returns a source map of the generated YAML', () {
+      final path = '${tmp.path}/schema.k.map';
+      final results = runFiles(['$_testData/schema.k'],
+          options: KclOptions(sourcemapOutput: path));
+      final map = jsonDecode(results.sourcemap) as Map<String, Object?>;
+      expect(map['version'], 3);
+      expect(map['file'], path);
+      expect(map['sources'], [endsWith('schema.k')]);
+      expect(File(path).existsSync(), isFalse,
+          reason: 'the runtime only returns the map');
+    });
+
+    test('is empty when not requested', () {
+      expect(runFiles(['$_testData/schema.k']).sourcemap, isEmpty);
+    });
+  });
+
   group('Kcl', () {
     test('exposes the same entry points as the top-level functions', () {
       expect(Kcl.run('a = 1').first.get('a'), 1);
       expect(Kcl.runFiles(['$_testData/schema.k']).first.get('app.replicas'), 2);
     });
   });
+}
+
+/// A [StringSink] that records every call it receives.
+class _RecordingSink implements StringSink {
+  final List<Object?> calls = [];
+
+  @override
+  void write(Object? object) => calls.add(object);
+
+  @override
+  void writeAll(Iterable<Object?> objects, [String separator = '']) =>
+      calls.add(objects);
+
+  @override
+  void writeCharCode(int charCode) => calls.add(charCode);
+
+  @override
+  void writeln([Object? object = '']) => calls.add(object);
 }
