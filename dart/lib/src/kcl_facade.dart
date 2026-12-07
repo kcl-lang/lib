@@ -9,7 +9,7 @@
 //   * `run(code, options: ...)` / `runFiles(paths, options: ...)` build the
 //     `ExecProgramArgs` payload for you instead of spelling out 22 fields.
 //   * The multi-document YAML/JSON stream the runtime emits is split into
-//     `KclResult` values, with YAML and JSON renderings paired by position.
+//     `KclResult` values, each YAML document paired with its own JSON value.
 //
 // Design notes (Dart-first, not a kcl-go transliteration):
 //   * Options are one immutable [KclOptions] value object with named fields,
@@ -322,7 +322,10 @@ List<Object?> parseJsonStream(String json) {
 ///
 /// [value] is the document decoded from the runtime's JSON stream: nested
 /// `Map<String, Object?>` / `List<Object?>` with Dart scalars inside. It is
-/// null when the run was YAML-only — see [jsonString].
+/// null when the runtime emitted no JSON for the document: in a YAML-only run,
+/// and for the list, scalar and None documents of a multi-document
+/// `manifests.yaml_stream`, whose JSON stream only carries the mappings. Read
+/// [yamlString] for those.
 class KclResult {
   /// The decoded document, or null when the run produced no JSON for it.
   final Object? value;
@@ -340,7 +343,8 @@ class KclResult {
   /// The JSON rendering of this document's value.
   ///
   /// When the runtime emitted no JSON for this document, falls back to
-  /// re-encoding [value]; when the run was YAML-only this returns `''`.
+  /// re-encoding [value]; when there is no value either (a YAML-only run, or a
+  /// list, scalar or None document of a stream) this returns `''`.
   String get jsonString {
     final document = _jsonDocument;
     if (document != null) return document;
@@ -398,8 +402,9 @@ class KclResult {
 }
 
 const _noJsonHint =
-    'the runtime emitted YAML only (options.format == "yaml"); value access '
-    'requires the JSON result — drop `format` from the options or read '
+    'the runtime emitted no JSON for this document (options.format == "yaml", '
+    'or a list, scalar or None document of a manifests.yaml_stream); value '
+    'access requires the JSON result — drop `format` from the options or read '
     'yamlString instead';
 
 String _typeNameOf(Object? value) {
@@ -438,8 +443,144 @@ class KclResultList extends UnmodifiableListView<KclResult> {
   String toString() => 'KclResultList(${super.join(', ')})';
 }
 
+/// The shape of a YAML document or sequence item emitted by the runtime.
+enum _Shape { mapping, list, scalar }
+
+/// A quoted mapping key at the start of a line: `'key':` or `"key":`.
+final _quotedKey =
+    RegExp(r'''^(?:'(?:[^']|'')*'|"(?:[^"\\]|\\.)*")[ \t]*:(?:[ \t]|$)''');
+
+/// The `:` that ends an unquoted mapping key: followed by a blank or the end
+/// of the line.
+final _plainKey = RegExp(r':(?:[ \t]|$)');
+
+/// The shape of the node that starts the runtime-emitted YAML [line].
+///
+/// `{}` or a `key:` line whose key is plain or quoted is a mapping, and `- `,
+/// a bare `-` or `[` starts a list. Anything else is a scalar: block strings
+/// start with `|` or `>`, and a scalar never holds an unquoted `: ` or a
+/// trailing `:`, because the runtime quotes such strings (`'a: b'`, `'key:'`).
+_Shape _shapeOf(String line) {
+  if (line.startsWith('{')) return _Shape.mapping;
+  if (line == '-' || line.startsWith('- ') || line.startsWith('[')) {
+    return _Shape.list;
+  }
+  if (line.startsWith('|') || line.startsWith('>')) return _Shape.scalar;
+  if (line.startsWith("'") || line.startsWith('"')) {
+    return _quotedKey.hasMatch(line) ? _Shape.mapping : _Shape.scalar;
+  }
+  return _plainKey.hasMatch(line) ? _Shape.mapping : _Shape.scalar;
+}
+
+/// Whether the JSON [value] can be the value of a document of [shape].
+bool _fits(_Shape shape, Object? value) => switch (shape) {
+      _Shape.mapping => value is Map,
+      _Shape.list => value is List,
+      _Shape.scalar => value is! Map && value is! List,
+    };
+
+/// The non-blank lines of [document], without a trailing `\r`.
+List<String> _lines(String document) => [
+      for (final line in document.split('\n'))
+        if (line.trim().isNotEmpty)
+          line.endsWith('\r') ? line.substring(0, line.length - 1) : line,
+    ];
+
+int _indentOf(String line) => line.length - line.trimLeft().length;
+
+/// Whether [line] holds a block sequence item (`- ...` or a bare `-`) at
+/// column [indent].
+bool _isItemAt(String line, int indent) =>
+    _indentOf(line) == indent &&
+    line.length > indent &&
+    line[indent] == '-' &&
+    (line.length == indent + 1 || line[indent + 1] == ' ');
+
+/// How many values the runtime puts in the JSON stream for the list
+/// [document] of a `manifests.yaml_stream`: one for every item that is a
+/// mapping, looking into nested lists but not into the mappings themselves.
+int _streamMappingsInList(String document) {
+  final lines = _lines(document);
+  var count = 0;
+
+  // Walks the block sequence whose first item is at column [indent] of
+  // lines[i], and returns the index of the first line after the sequence.
+  int walk(int i, int indent) {
+    while (true) {
+      final rest = lines[i].substring(indent + 1);
+      final content = rest.trimLeft();
+      if (content.isEmpty) {
+        // A bare `-`: the item's node starts on the next, deeper line.
+        i++;
+        if (i < lines.length && _indentOf(lines[i]) > indent) {
+          final itemIndent = _indentOf(lines[i]);
+          if (_isItemAt(lines[i], itemIndent)) {
+            i = walk(i, itemIndent);
+          } else if (_shapeOf(lines[i].trimLeft()) == _Shape.mapping) {
+            count++;
+          }
+        }
+      } else if (content == '-' || content.startsWith('- ')) {
+        // `- - ...`: a nested sequence whose first item is on this line.
+        i = walk(i, indent + 1 + rest.length - content.length);
+      } else {
+        if (_shapeOf(content) == _Shape.mapping) count++;
+        i++;
+      }
+      // The rest of the item (more keys, nested values, block text) is
+      // indented deeper than its `-`.
+      while (i < lines.length && _indentOf(lines[i]) > indent) {
+        i++;
+      }
+      if (i >= lines.length || !_isItemAt(lines[i], indent)) return i;
+    }
+  }
+
+  if (lines.isNotEmpty && _isItemAt(lines.first, 0)) walk(0, 0);
+  return count;
+}
+
+/// Maps each YAML document to the index of its JSON stream value, or -1 when
+/// it has none.
+///
+/// A plain result, or a stream whose documents are all mappings, has one JSON
+/// value per document. A `manifests.yaml_stream` of other values does not:
+/// the runtime puts only mappings in its JSON stream, one for every mapping
+/// document and one for every mapping inside a list document (nested lists
+/// included), and nothing for scalars and None. The documents are then
+/// matched against that layout: mappings take their own value, while lists
+/// and scalars have none. If the layout does not add up, no document gets a
+/// value, rather than another document's.
+List<int> _jsonIndexes(List<String> documents, List<Object?> values) {
+  final shapes = [
+    for (final document in documents) _shapeOf(_lines(document).first),
+  ];
+  if (documents.length == values.length &&
+      Iterable<int>.generate(documents.length)
+          .every((i) => _fits(shapes[i], values[i]))) {
+    return List<int>.generate(documents.length, (i) => i);
+  }
+  var next = 0;
+  final indexes = <int>[];
+  for (var i = 0; i < documents.length; i++) {
+    switch (shapes[i]) {
+      case _Shape.mapping:
+        indexes.add(next++);
+      case _Shape.list:
+        indexes.add(-1);
+        next += _streamMappingsInList(documents[i]);
+      case _Shape.scalar:
+        indexes.add(-1);
+    }
+  }
+  final matches = next == values.length &&
+      indexes.every((j) => j < 0 || values[j] is Map);
+  return matches ? indexes : List<int>.filled(documents.length, -1);
+}
+
 /// Port of kcl-go's `ExecResultToKCLResult`: raise `err_message`, then pair the
-/// YAML documents (split on `---`) with the JSON stream values by position.
+/// YAML documents (split on `---`) with the JSON stream values (see
+/// [_jsonIndexes]).
 KclResultList _wrapResult(ExecProgramResult resp) {
   if (resp.errMessage.isNotEmpty) {
     throw KclError(resp.errMessage);
@@ -456,20 +597,20 @@ KclResultList _wrapResult(ExecProgramResult resp) {
       .where((l) => l.trim().isNotEmpty)
       .toList();
   final values = parseJsonStream(jsonResult);
-  final count =
-      documents.length > values.length ? documents.length : values.length;
 
-  final results = <KclResult>[];
-  for (var i = 0; i < count; i++) {
-    final document = i < documents.length ? documents[i] : '';
-    if (document.trim().isEmpty && i >= values.length) continue;
-    results.add(KclResult(
-      i < values.length ? values[i] : null,
-      document,
-      i < lines.length ? lines[i] : null,
-    ));
+  if (documents.isEmpty) {
+    // JSON-only run (`format: 'json'`): one result per JSON value.
+    return KclResultList([
+      for (var i = 0; i < values.length; i++) KclResult(values[i], '', lines[i]),
+    ], resp);
   }
-  return KclResultList(results, resp);
+  final indexes = _jsonIndexes(documents, values);
+  return KclResultList([
+    for (var i = 0; i < documents.length; i++)
+      indexes[i] < 0
+          ? KclResult(null, documents[i], null)
+          : KclResult(values[indexes[i]], documents[i], lines[indexes[i]]),
+  ], resp);
 }
 
 // ---------------------------------------------------------------------------

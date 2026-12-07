@@ -232,6 +232,167 @@ void main() {
         reason: 'value access needs the JSON result',
       );
     });
+
+    test('splits a stream into documents that each carry their value', () {
+      final results =
+          run('import manifests\nmanifests.yaml_stream([{a = 1}, {b = 2}])');
+      expect(results.map((r) => r.yamlString), ['a: 1', 'b: 2']);
+      expect(results.map((r) => r.value), [
+        {'a': 1},
+        {'b': 2}
+      ]);
+      expect(results.map((r) => r.jsonString), ['{"a": 1}', '{"b": 2}']);
+    });
+
+    test("gives stream documents left out of the JSON no value, not another's",
+        () {
+      // The runtime's JSON stream only carries the mapping documents of a
+      // multi-document stream, so pairing by position moved every value after
+      // the first None, list or scalar onto the wrong document.
+      final results = run([
+        'import manifests',
+        'deployment = {kind = "Deployment"}',
+        'service = {kind = "Service"}',
+        'manifests.yaml_stream([deployment, None, [1, 2], "text", service, {}])',
+      ].join('\n'));
+      expect(results.map((r) => r.yamlString), [
+        'kind: Deployment',
+        'null',
+        '- 1\n- 2',
+        'text',
+        'kind: Service',
+        '{}',
+      ]);
+      expect(results.map((r) => r.value), [
+        {'kind': 'Deployment'},
+        null,
+        null,
+        null,
+        {'kind': 'Service'},
+        <String, Object?>{},
+      ]);
+      expect(results.map((r) => r.jsonString), [
+        '{"kind": "Deployment"}',
+        '',
+        '',
+        '',
+        '{"kind": "Service"}',
+        '{}',
+      ]);
+      expect(results[4].get('kind'), 'Service');
+      expect(results[1].get('kind'), isNull);
+      expect(
+        () => results[2].toList(),
+        throwsA(isA<KclError>().having(
+            (e) => e.message, 'message', contains('yaml_stream'))),
+      );
+    });
+
+    test('keeps the values of mappings with quoted or tricky keys in a stream',
+        () {
+      final results = run('import manifests\n'
+          'manifests.yaml_stream(["a: b", {"a: b" = 1}, "it\'s", '
+          '{"it\'s" = 2}, {"null" = 3}, "http://x", {"-x" = 4}])');
+      expect(results.map((r) => r.yamlString), [
+        "'a: b'",
+        "'a: b': 1",
+        "it's",
+        "it's: 2",
+        "'null': 3",
+        'http://x',
+        "'-x': 4",
+      ]);
+      expect(results.map((r) => r.value), [
+        null,
+        {'a: b': 1},
+        null,
+        {"it's": 2},
+        {'null': 3},
+        null,
+        {'-x': 4},
+      ]);
+    });
+
+    test('skips the JSON values of the mappings inside list documents', () {
+      // The runtime also puts every mapping it finds in a list document,
+      // through nested lists, in the JSON stream, but not the list itself.
+      final results = run([
+        'import manifests',
+        'manifests.yaml_stream([',
+        '    [{a = 1}], {b = 2}, [1, [{c = 3}, 4], {d = [{e = 5}]}],',
+        '    {f = [{g = 6}]}, [], {h = 7},',
+        '])',
+      ].join('\n'));
+      expect(results.map((r) => r.yamlString), [
+        '- a: 1',
+        'b: 2',
+        '- 1\n- - c: 3\n  - 4\n- d:\n  - e: 5',
+        'f:\n- g: 6',
+        '[]',
+        'h: 7',
+      ]);
+      expect(results.map((r) => r.value), [
+        null,
+        {'b': 2},
+        null,
+        {
+          'f': [
+            {'g': 6}
+          ]
+        },
+        null,
+        {'h': 7},
+      ]);
+    });
+
+    test('returns one result per document when the JSON stream is longer', () {
+      final results = run('import manifests\n'
+          'manifests.yaml_stream([[{a = 1}, {b = 2}], {c = 3}])');
+      expect(results.map((r) => r.yamlString), ['- a: 1\n- b: 2', 'c: 3']);
+      expect(results.map((r) => r.value), [
+        null,
+        {'c': 3}
+      ]);
+    });
+
+    test('gives a single list document of a stream no mapping as its value',
+        () {
+      final results =
+          run('import manifests\nmanifests.yaml_stream([[1, {a = 1}]])');
+      expect(results.length, 1);
+      expect(results.first.yamlString, '- 1\n- a: 1');
+      expect(results.first.value, isNull);
+    });
+
+    test('keeps a list value selected from a plain result', () {
+      final results = run('a = [1, {b = 2}]',
+          options: const KclOptions(selectors: ['a']));
+      expect(results.length, 1);
+      expect(results.first.value, [
+        1,
+        {'b': 2}
+      ]);
+    });
+
+    test('keeps the scalar value of a single-document stream', () {
+      // A lone scalar, None or mapping document is the JSON result itself.
+      final results = run('import manifests\nmanifests.yaml_stream(["only"])');
+      expect(results.length, 1);
+      expect(results.first.value, 'only');
+      expect(results.first.yamlString, 'only');
+    });
+
+    test('format "json" yields one result per JSON stream value', () {
+      final results = run(
+        'import manifests\nmanifests.yaml_stream([{a = 1}, None, {b = 2}])',
+        options: const KclOptions(format: 'json'),
+      );
+      expect(results.map((r) => r.value), [
+        {'a': 1},
+        {'b': 2}
+      ]);
+      expect(results.map((r) => r.yamlString), ['', '']);
+    });
   });
 
   group('runFiles', () {

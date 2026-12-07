@@ -264,6 +264,11 @@ Semantics worth knowing:
 - **YAML-only runs have no value.** With `KclOptions(format: 'yaml')` the
   runtime emits no JSON, so `value` is `null` and `get`/`toMap`/`toList` raise
   `KclError` with an explanatory message. Read `yamlString` instead.
+- **Stream documents.** In a multi-document `manifests.yaml_stream`, the
+  runtime's JSON stream only holds mappings: one for each mapping document and
+  one for each mapping inside a list document. Every mapping document gets its
+  own value, while list, scalar and `None` documents keep their `yamlString`
+  and have a `null` value, as in a YAML-only run.
 - **Settings resolution.** `KclOptions.settings` accepts a `kcl.yaml` path, a
   `List<String>` of paths, or a `Map<String, String>` of `-E` package name to
   path. Settings files are parsed by the native `loadSettingsFiles` RPC — the
