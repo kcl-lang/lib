@@ -189,7 +189,7 @@ so the reply is identical either way.
   `BuiltinService` name `spec.proto` gives them — `Ping` and `ListMethod` —
   and every other RPC under `KclService`. There is no `KclService.ListMethod`
   alias, so that wrapper cannot fall back to it; `listMethod` returns all 33
-  names the v0.13.3 core registers. Five of those (`GenerateRust`,
+  names the v0.13.4 core registers. Five of those (`GenerateRust`,
   `GeneratePython`, `GenerateGo`, `GenerateJava`, `GenerateTypeScript`) are
   not wrapped by this binding.
 + `execProgram`, `validateCode`, and the `KclService.Test` wrapper

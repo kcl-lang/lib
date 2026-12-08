@@ -242,4 +242,4 @@ jobs:
             echo "::error::no NuGet API key: the trusted publishing exchange did not issue one"
             exit 1
           fi
-          dotnet nuget push KclLib.0.13.3.nupkg -k "${NUGET_API_KEY}" -s https://api.nuget.org/v3/index.json
+          dotnet nuget push KclLib.0.13.4.nupkg -k "${NUGET_API_KEY}" -s https://api.nuget.org/v3/index.json

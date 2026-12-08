@@ -9,7 +9,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="KclLib" Version="0.13.3" />
+    <PackageReference Include="KclLib" Version="0.13.4" />
   </ItemGroup>
 
 </Project>
