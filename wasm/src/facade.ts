@@ -11,7 +11,14 @@
 // * `run` / `runFiles` are synchronous, following the low-level wrappers.
 // * Failures raise `KclError` (an `Error` subclass); a non-empty runtime
 //   `err_message` becomes the exception message, mirroring kcl-go's
-//   `ExecResultToKCLResult`.
+//   `ExecResultToKCLResult`. As there, `log_message` goes to the `logger`
+//   option first, so a failed run keeps its `print()` output.
+// * `run` / `runFiles` return one `KclResult` for the run. Its `documents`
+//   split a multi-document result (`manifests.yaml_stream`) on `---` and
+//   pair each document with its value from the runtime's JSON stream. That
+//   stream only carries mappings, so the pairing reads each document's
+//   shape from its first YAML line instead of trusting positions (a port of
+//   the Dart facade's rules, which also work without a YAML parser).
 // * Execution goes through the typed `ExecProgram` RPC (the method is
 //   registered in the WASM artifact even though the package historically
 //   exposed only the string-based `invokeKCLRun` for execution), so
@@ -23,10 +30,10 @@
 //   TypeScript and no YAML dependency is introduced. Settings values form
 //   the base; explicit option keys win.
 // * The Go `_type` rewrite hook (`hook.go`) is applied to the parsed value
-//   view (`get` / `toObject`), not to the raw `yamlResult` / `jsonResult`
-//   strings: re-rendering YAML in JS would require a YAML serializer, and
-//   the runtime already emits schema names unqualified in single-package
-//   programs, so the raw strings are left exactly as emitted.
+//   view (`get` / `toObject` / `KclDocument.value`), not to the raw YAML /
+//   JSON strings: re-rendering YAML in JS would require a YAML serializer,
+//   and the runtime already emits schema names unqualified in
+//   single-package programs, so the raw strings are left exactly as emitted.
 
 import {
   Argument,
@@ -52,6 +59,15 @@ export class KclError extends Error {
     }
   }
 }
+
+/**
+ * Receives the `print()` output of a run (kcl-go `WithLogger`): a function,
+ * or any object with a `write(message)` method, such as Node's
+ * `process.stdout`.
+ */
+export type KclLogger =
+  | ((message: string) => void)
+  | { write(message: string): unknown };
 
 /** Options accepted by {@link run} / {@link runFiles}. */
 export interface RunOptions {
@@ -123,6 +139,23 @@ export interface RunOptions {
   printOverrideAst?: boolean;
   /** Toggle `fast_eval`; explicit value wins over the settings file. */
   fastEval?: boolean;
+  /**
+   * Receives the run's `print()` output, `log_message` (kcl-go
+   * `WithLogger`). It is called once, right after the runtime returns and
+   * before a failed run throws, so the lines printed before a failing
+   * `assert` are not lost. A run that prints nothing does not call it. An
+   * error thrown by the logger is raised as a {@link KclError} whose
+   * `cause` is the original error.
+   */
+  logger?: KclLogger;
+  /**
+   * Request a Source Map v3 document for the generated YAML, read through
+   * {@link KclResult.sourcemap} (kcl-go `WithSourcemapOutput`). The runtime
+   * records the path as the map's `file` entry and writes no file. The map
+   * covers the YAML output, so a `format: "json"` run returns none, and an
+   * empty path requests none.
+   */
+  sourcemapOutput?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -149,6 +182,8 @@ interface ResolvedOptions {
   errorFormat?: string;
   format?: string;
   printOverrideAst?: boolean;
+  sourcemapOutput?: string;
+  logger?: KclLogger;
 }
 
 const BOOLEAN_OPTION_KEYS = [
@@ -203,6 +238,20 @@ function normalizeExternalPkgs(
   }
   throw new KclError(
     "options.externalPkgs must be an array of { pkgName, pkgPath } or a name-to-path object"
+  );
+}
+
+function normalizeLogger(value: unknown): KclLogger {
+  if (
+    typeof value === "function" ||
+    (value !== null &&
+      typeof value === "object" &&
+      typeof (value as { write?: unknown }).write === "function")
+  ) {
+    return value as KclLogger;
+  }
+  throw new KclError(
+    "options.logger must be a function or an object with a write method"
   );
 }
 
@@ -349,11 +398,18 @@ function overlayOptions(
   if (options.printOverrideAst !== undefined) {
     base.printOverrideAst = Boolean(options.printOverrideAst);
   }
+  if (options.sourcemapOutput !== undefined) {
+    base.sourcemapOutput = String(options.sourcemapOutput);
+  }
+  if (options.logger !== undefined) {
+    base.logger = normalizeLogger(options.logger);
+  }
 }
 
 function materialize(base: ResolvedOptions): {
   args: ExecProgramArgs;
   fullTypePath: boolean;
+  logger?: KclLogger;
 } {
   return {
     args: {
@@ -376,8 +432,10 @@ function materialize(base: ResolvedOptions): {
       errorFormat: base.errorFormat,
       format: base.format,
       printOverrideAst: base.printOverrideAst,
+      sourcemapOutput: base.sourcemapOutput,
     },
     fullTypePath: base.fullTypePath ?? false,
+    logger: base.logger,
   };
 }
 
@@ -386,8 +444,9 @@ function materialize(base: ResolvedOptions): {
 // ---------------------------------------------------------------------------
 
 const NO_JSON_HINT =
-  'the runtime emitted YAML only (format "yaml"); value access requires the JSON result — ' +
-  'drop `format: "yaml"` from the options or read `yamlResult` instead';
+  'the runtime emitted no JSON for this document (format "yaml", or a list, scalar or None ' +
+  "document of a manifests.yaml_stream); value access requires the JSON result — " +
+  'drop `format: "yaml"` from the options or read `yamlString` / `yamlResult` instead';
 
 // Port of kcl-go's `modifyType` (hook.go): rewrite `_type` values to their
 // last path segment in place. Applied to the parsed JSON value view.
@@ -411,46 +470,46 @@ function rewriteTypeAttributes(value: unknown): void {
   }
 }
 
-/** One evaluated configuration document. */
-export class KclResult {
-  private parsedValue: unknown;
-  private parsed = false;
-
-  constructor(
-    private readonly raw: ExecProgramResult,
-    private readonly fullTypePath: boolean
-  ) {}
-
-  /** The raw `yaml_result` string emitted by the runtime ("" when the run was JSON-only). */
-  get yamlResult(): string {
-    return this.raw.yamlResult;
+// Split a YAML stream into its documents on `---` separator lines (trailing
+// whitespace or `#` comments allowed), like kcl-go's `SplitDocuments`.
+// Anything else on a separator line raises. Empty documents are dropped.
+function splitDocuments(text: string): string[] {
+  const docs: string[] = [];
+  if (!text) {
+    return docs;
   }
-
-  /** The raw `json_result` string emitted by the runtime ("" when the run was YAML-only). */
-  get jsonResult(): string {
-    return this.raw.jsonResult;
-  }
-
-  /** Log output produced by the run, if any. */
-  get logMessage(): string {
-    return this.raw.logMessage;
-  }
-
-  /** The runtime error message ("" on success). Non-empty values are raised as {@link KclError} by {@link run} / {@link runFiles} before a result is returned. */
-  get errMessage(): string {
-    return this.raw.errMessage;
-  }
-
-  private parseValue(): unknown {
-    if (this.parsed) {
-      return this.parsedValue;
+  let current: string[] = [];
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line.startsWith("---")) {
+      const rest = line.slice(3).trim();
+      if (rest !== "" && !rest.startsWith("#")) {
+        throw new KclError(`invalid document separator: ${line.trim()}`);
+      }
+      docs.push(current.join("\n"));
+      current = [];
+    } else {
+      current.push(rawLine);
     }
-    if (!this.raw.jsonResult) {
-      throw new KclError(NO_JSON_HINT);
+  }
+  docs.push(current.join("\n"));
+  return docs
+    .map((doc) => doc.replace(/\n+$/, ""))
+    .filter((doc) => doc.trim() !== "");
+}
+
+// The runtime emits a JSON *stream* for multi-document results: one compact
+// JSON value per line (serde_json never emits a literal newline inside a
+// string), so splitting on lines is safe.
+function parseJsonStream(json: string): { values: unknown[]; lines: string[] } {
+  const values: unknown[] = [];
+  const lines: string[] = [];
+  for (const line of json.split("\n")) {
+    if (line.trim() === "") {
+      continue;
     }
-    let value: unknown;
     try {
-      value = JSON.parse(this.raw.jsonResult);
+      values.push(JSON.parse(line));
     } catch (err) {
       throw new KclError(
         `failed to parse KCL JSON result: ${
@@ -459,26 +518,248 @@ export class KclResult {
         { cause: err }
       );
     }
-    // kcl-go's typeAttributeHook: with `include_schema_type_path` on and
-    // `full_type_path` off (the default), strip `_type` to its last
-    // segment. See the module header for why the raw strings are not
-    // rewritten.
-    if (!this.fullTypePath) {
+    lines.push(line);
+  }
+  return { values, lines };
+}
+
+// The shape of a YAML document or sequence item emitted by the runtime.
+type Shape = "mapping" | "list" | "scalar";
+
+// A quoted mapping key at the start of a line: 'key': or "key":
+const QUOTED_KEY = /^(?:'(?:[^']|'')*'|"(?:[^"\\]|\\.)*")[ \t]*:(?:[ \t]|$)/;
+
+// The `:` that ends an unquoted mapping key: followed by a blank or the end
+// of the line.
+const PLAIN_KEY = /:(?:[ \t]|$)/;
+
+// The shape of the node that starts the runtime-emitted YAML `line`. `{}`, a
+// `key:` line whose key is plain or quoted, or a `? ` complex key (the
+// runtime writes a key that holds a line break, or is over 1024 characters
+// long, that way) is a mapping, and `- `, a bare `-` or `[` starts a list.
+// Anything else is a scalar: block strings start with `|` or `>`, and a
+// scalar never starts with `? ` or holds an unquoted `: ` or a trailing `:`,
+// because the runtime quotes such strings (`'? x'`, `'a: b'`, `'key:'`).
+function shapeOf(line: string): Shape {
+  if (line.startsWith("{") || line === "?" || line.startsWith("? ")) {
+    return "mapping";
+  }
+  if (line === "-" || line.startsWith("- ") || line.startsWith("[")) {
+    return "list";
+  }
+  if (line.startsWith("|") || line.startsWith(">")) {
+    return "scalar";
+  }
+  if (line.startsWith("'") || line.startsWith('"')) {
+    return QUOTED_KEY.test(line) ? "mapping" : "scalar";
+  }
+  return PLAIN_KEY.test(line) ? "mapping" : "scalar";
+}
+
+function isMap(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// Whether the JSON `value` can be the value of a document of `shape`.
+function fits(shape: Shape, value: unknown): boolean {
+  switch (shape) {
+    case "mapping":
+      return isMap(value);
+    case "list":
+      return Array.isArray(value);
+    default:
+      return !isMap(value) && !Array.isArray(value);
+  }
+}
+
+// The non-blank lines of `document`, without a trailing `\r`.
+function nonBlankLines(document: string): string[] {
+  return document
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
+}
+
+function indentOf(line: string): number {
+  return line.length - line.trimStart().length;
+}
+
+// Whether `line` holds a block sequence item (`- ...` or a bare `-`) at
+// column `indent`.
+function isItemAt(line: string, indent: number): boolean {
+  return (
+    indentOf(line) === indent &&
+    line.length > indent &&
+    line[indent] === "-" &&
+    (line.length === indent + 1 || line[indent + 1] === " ")
+  );
+}
+
+// How many values the runtime puts in the JSON stream for the list
+// `document` of a `manifests.yaml_stream`: one for every item that is a
+// mapping, looking into nested lists but not into the mappings themselves.
+function streamMappingsInList(document: string): number {
+  const lines = nonBlankLines(document);
+  let count = 0;
+
+  // Walks the block sequence whose first item is at column `indent` of
+  // lines[start], and returns the index of the first line after it.
+  const walk = (start: number, indent: number): number => {
+    let i = start;
+    for (;;) {
+      const rest = lines[i].slice(indent + 1);
+      const content = rest.trimStart();
+      if (content === "") {
+        // A bare `-`: the item's node starts on the next, deeper line.
+        i++;
+        if (i < lines.length && indentOf(lines[i]) > indent) {
+          const itemIndent = indentOf(lines[i]);
+          if (isItemAt(lines[i], itemIndent)) {
+            i = walk(i, itemIndent);
+          } else if (shapeOf(lines[i].trimStart()) === "mapping") {
+            count++;
+          }
+        }
+      } else if (content === "-" || content.startsWith("- ")) {
+        // `- - ...`: a nested sequence whose first item is on this line.
+        i = walk(i, indent + 1 + rest.length - content.length);
+      } else {
+        if (shapeOf(content) === "mapping") {
+          count++;
+        }
+        i++;
+      }
+      // The rest of the item (more keys, nested values, block text) is
+      // indented deeper than its `-`.
+      while (i < lines.length && indentOf(lines[i]) > indent) {
+        i++;
+      }
+      if (i >= lines.length || !isItemAt(lines[i], indent)) {
+        return i;
+      }
+    }
+  };
+
+  if (lines.length > 0 && isItemAt(lines[0], 0)) {
+    walk(0, 0);
+  }
+  return count;
+}
+
+// Map each YAML document to the index of its JSON stream value, or -1 when
+// it has none.
+//
+// A plain result, or a stream whose documents are all mappings, has one JSON
+// value per document. A `manifests.yaml_stream` of other values does not:
+// the runtime puts only mappings in its JSON stream, one for every mapping
+// document and one for every mapping inside a list document (nested lists
+// included), and nothing for scalars and None. The documents are then
+// matched against that layout: mappings take their own value, while lists
+// and scalars have none. If the layout does not add up, no document gets a
+// value, rather than another document's.
+function jsonIndexes(documents: string[], values: unknown[]): number[] {
+  const shapes = documents.map((document) =>
+    shapeOf(nonBlankLines(document)[0] ?? "")
+  );
+  if (
+    documents.length === values.length &&
+    shapes.every((shape, i) => fits(shape, values[i]))
+  ) {
+    return documents.map((_, i) => i);
+  }
+  let next = 0;
+  const indexes = documents.map((document, i) => {
+    switch (shapes[i]) {
+      case "mapping":
+        return next++;
+      case "list":
+        next += streamMappingsInList(document);
+        return -1;
+      default:
+        return -1;
+    }
+  });
+  const matches =
+    next === values.length && indexes.every((j) => j < 0 || isMap(values[j]));
+  return matches ? indexes : documents.map(() => -1);
+}
+
+// Split a run's output into its documents: the YAML documents paired with
+// their JSON stream values (see jsonIndexes), or, for a JSON-only run
+// (format "json"), one document per JSON value.
+function splitResult(
+  resp: ExecProgramResult,
+  fullTypePath: boolean
+): KclDocument[] {
+  const documents = splitDocuments(resp.yamlResult);
+  const { values, lines } = parseJsonStream(resp.jsonResult);
+  // kcl-go's typeAttributeHook: with `include_schema_type_path` on and
+  // `full_type_path` off (the default), strip `_type` to its last segment.
+  // See the module header for why the raw strings are not rewritten.
+  if (!fullTypePath) {
+    for (const value of values) {
       rewriteTypeAttributes(value);
     }
-    this.parsedValue = value;
-    this.parsed = true;
-    return value;
+  }
+  if (documents.length === 0) {
+    return values.map((value, i) => new KclDocument(value, "", lines[i]));
+  }
+  const indexes = jsonIndexes(documents, values);
+  return documents.map((document, i) => {
+    const j = indexes[i];
+    return j < 0
+      ? new KclDocument(undefined, document, "")
+      : new KclDocument(values[j], document, lines[j]);
+  });
+}
+
+function typeNameOf(value: unknown): string {
+  if (Array.isArray(value)) {
+    return "list";
+  }
+  if (isMap(value)) {
+    return "map";
+  }
+  return value === null ? "null" : typeof value;
+}
+
+/**
+ * One document of a run's output, see {@link KclResult.documents}. A plain
+ * run has one; a `manifests.yaml_stream` has one per `---` separated
+ * document.
+ */
+export class KclDocument {
+  constructor(
+    /**
+     * The parsed document value, with `_type` rewritten unless the run set
+     * {@link RunOptions.fullTypePath}. `undefined` when the runtime emitted
+     * no JSON for this document: a `format: "yaml"` run, or a list, scalar
+     * or None document of a multi-document `manifests.yaml_stream`, whose
+     * JSON stream only carries mappings.
+     */
+    readonly value: unknown,
+    /** The YAML text of this document ("" when the run was JSON-only). */
+    readonly yamlString: string,
+    /** The JSON text of this document as emitted by the runtime ("" when it emitted none). */
+    readonly jsonString: string
+  ) {}
+
+  private requireValue(): unknown {
+    if (this.value === undefined) {
+      throw new KclError(NO_JSON_HINT);
+    }
+    return this.value;
   }
 
   /**
-   * Look up `dottedPath` in the parsed document: dots navigate nested maps
+   * Look up `dottedPath` in the document: dots navigate nested maps
    * (`"a.b.c"`), integer segments index into lists (`"a.0.b"`). Returns
    * `undefined` when any segment is missing. With no argument, returns the
-   * whole document value.
+   * whole document value. Throws {@link KclError} when the document has no
+   * parsed `value`.
    */
   get(dottedPath?: string): unknown {
-    const value = this.parseValue();
+    const value = this.requireValue();
     if (dottedPath === undefined || dottedPath === null) {
       return value;
     }
@@ -507,21 +788,149 @@ export class KclResult {
    * a map.
    */
   toObject(): Record<string, unknown> {
-    const value = this.parseValue();
-    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
-      return value as Record<string, unknown>;
+    const value = this.requireValue();
+    if (isMap(value)) {
+      return value;
     }
     throw new KclError(
-      `failed to convert result to map: got ${
-        Array.isArray(value) ? "list" : value === null ? "null" : typeof value
-      }`
+      `failed to convert result to map: got ${typeNameOf(value)}`
+    );
+  }
+
+  /** The document as an array; throws {@link KclError} when it is not a list. */
+  toList(): unknown[] {
+    const value = this.requireValue();
+    if (Array.isArray(value)) {
+      return value;
+    }
+    throw new KclError(
+      `failed to convert result to list: got ${typeNameOf(value)}`
     );
   }
 }
 
-// Port of kcl-go's ExecResultToKCLResult: raise err_message, wrap the raw
-// result for ergonomic access.
-function wrapResult(resp: ExecProgramResult, fullTypePath: boolean): KclResult {
+/**
+ * The result of a run: the raw runtime output, its
+ * {@link KclResult.documents}, and `get` / `toObject` for the usual
+ * single-document run.
+ */
+export class KclResult {
+  private cachedDocuments?: readonly KclDocument[];
+
+  constructor(
+    private readonly raw: ExecProgramResult,
+    private readonly fullTypePath: boolean
+  ) {}
+
+  /** The raw `yaml_result` string emitted by the runtime ("" when the run was JSON-only). */
+  get yamlResult(): string {
+    return this.raw.yamlResult;
+  }
+
+  /** The raw `json_result` string emitted by the runtime ("" when the run was YAML-only). */
+  get jsonResult(): string {
+    return this.raw.jsonResult;
+  }
+
+  /** Log output produced by the run, if any. */
+  get logMessage(): string {
+    return this.raw.logMessage;
+  }
+
+  /** The runtime error message ("" on success). Non-empty values are raised as {@link KclError} by {@link run} / {@link runFiles} before a result is returned. */
+  get errMessage(): string {
+    return this.raw.errMessage;
+  }
+
+  /**
+   * The Source Map v3 document for the generated YAML ("" unless the run
+   * set {@link RunOptions.sourcemapOutput}). Mirrors kcl-go's
+   * `KCLResultList.GetSourcemap`.
+   */
+  get sourcemap(): string {
+    return this.raw.sourcemap;
+  }
+
+  /**
+   * The documents of the run, in order (a frozen array): one for a plain
+   * result, one per `---` separated document of a `manifests.yaml_stream`,
+   * or one per JSON value of a `format: "json"` run. Parsed on first
+   * access; throws {@link KclError} when the runtime output cannot be
+   * parsed.
+   */
+  get documents(): readonly KclDocument[] {
+    if (this.cachedDocuments === undefined) {
+      this.cachedDocuments = Object.freeze(
+        splitResult(this.raw, this.fullTypePath)
+      );
+    }
+    return this.cachedDocuments;
+  }
+
+  // The run's only document. `get` / `toObject` read it, so a
+  // multi-document run points at `documents` instead of answering for one
+  // of them.
+  private onlyDocument(): KclDocument {
+    const documents = this.documents;
+    if (documents.length === 1) {
+      return documents[0];
+    }
+    throw new KclError(
+      documents.length === 0
+        ? "the run produced no documents"
+        : `the run produced ${documents.length} documents (a manifests.yaml_stream); ` +
+          "read them through `documents`"
+    );
+  }
+
+  /**
+   * {@link KclDocument.get} on the run's only document. Throws
+   * {@link KclError} when the run produced several documents (read them
+   * through {@link KclResult.documents}) or the document has no parsed
+   * value.
+   */
+  get(dottedPath?: string): unknown {
+    return this.onlyDocument().get(dottedPath);
+  }
+
+  /**
+   * {@link KclDocument.toObject} on the run's only document. Throws
+   * {@link KclError} when it is not a map, or the run produced several
+   * documents.
+   */
+  toObject(): Record<string, unknown> {
+    return this.onlyDocument().toObject();
+  }
+}
+
+function writeLog(logger: KclLogger, message: string): void {
+  try {
+    if (typeof logger === "function") {
+      logger(message);
+    } else {
+      logger.write(message);
+    }
+  } catch (err) {
+    throw new KclError(
+      `failed to write the log message: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+      { cause: err }
+    );
+  }
+}
+
+// Port of kcl-go's ExecResultToKCLResult: hand log_message to the logger,
+// raise err_message, then wrap the raw result. Its documents are split on
+// first access.
+function wrapResult(
+  resp: ExecProgramResult,
+  fullTypePath: boolean,
+  logger?: KclLogger
+): KclResult {
+  if (logger && resp.logMessage) {
+    writeLog(logger, resp.logMessage);
+  }
   if (resp.errMessage) {
     throw new KclError(resp.errMessage);
   }
@@ -561,14 +970,14 @@ function runInternal(
   if (base.paths.length === 0 && base.sources.length === 0) {
     throw new KclError("kcl.Run: no kcl file or code");
   }
-  const { args, fullTypePath } = materialize(base);
+  const { args, fullTypePath, logger } = materialize(base);
   let resp: ExecProgramResult;
   try {
     resp = execProgram(instance, args);
   } catch (err) {
     throw toKclError(err);
   }
-  return wrapResult(resp, fullTypePath);
+  return wrapResult(resp, fullTypePath, logger);
 }
 
 function normalizePaths(paths: string | string[]): string[] {
