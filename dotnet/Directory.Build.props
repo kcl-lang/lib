@@ -8,7 +8,7 @@
   -->
 
   <PropertyGroup>
-    <Version>0.13.3</Version>
+    <Version>0.13.4</Version>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <RepositoryUrl>https://github.com/kcl-lang/lib</RepositoryUrl>
     <RepositoryType>git</RepositoryType>

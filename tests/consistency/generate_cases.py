@@ -868,7 +868,9 @@ UNCOVERED_RPCS = {
 
 
 # The bindings must all run the same `kcl-api`. Every Cargo.toml pins
-# kcl-lang/kcl tag v0.13.3, and `go/install/install.go` downloads that release.
+# kcl-lang/kcl tag v0.13.3. `go/install/install.go` downloads the prebuilt
+# runtime named by `KCL_VERSION` (v0.13.4); that is the Go SDK and the
+# release-branch vendor, not the Cargo pin.
 # `list_method` pins `method_count` at 33: the 28 names from kcl v0.13.2 plus
 # GenerateRust, GeneratePython, GenerateGo, GenerateJava and GenerateTypeScript.
 # `load_package` pins `kcl_mod`, `apps` and `imports`. A runner built against an
