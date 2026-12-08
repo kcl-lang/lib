@@ -35,9 +35,22 @@ RPC — no YAML parser is bundled), `disableNone`, `sortKeys`, `showHidden`,
 `includeSchemaTypePath` / `fullTypePath`, `strictRangeCheck`, `verbose` /
 `debug`, `format` (`"json"` / `"yaml"`), `errorFormat`, `externalPkgs`
 (`"name=path"`), `compileOnly`, `fastEval`, `printOverrideAst`,
-`disableYamlResult` and a `log_message` `logger` sink. Explicit option fields
-win over settings-file values; repeated fields append after them, matching
-kcl-go's `Option.Merge` order semantics.
+`disableYamlResult`, `sourcemapOutput` and a `log_message` `logger` sink.
+Explicit option fields win over settings-file values; repeated fields append
+after them, matching kcl-go's `Option.Merge` order semantics.
+
+`sourcemapOutput` requests a Source Map v3 document that maps the generated
+YAML back to the KCL source (kcl-go's `WithSourcemapOutput`), returned as
+`KclResultList.sourcemap`. The runtime records the path as the map's `file`
+entry and writes no file. The map covers the YAML output, so a run with
+`format: "json"` returns none.
+
+```swift
+var withMap = KclOptions()
+withMap.sourcemapOutput = "main.k.map"
+let mapped = try Kcl.runFiles(["main.k"], options: withMap)
+print(mapped.sourcemap) // {"version":3,"file":"main.k.map","sources":[...],...}
+```
 
 With `includeSchemaTypePath` on, the facade rewrites `_type` attributes to
 their short name (`bbb.B` → `B`), mirroring kcl-go's `DefaultHooks`; pass
@@ -49,7 +62,27 @@ let ok = try Kcl.validate(
     code: "schema Person:\n    name: str\n    check:\n        name",
     data: "{\"name\": \"Alice\"}",
     format: "json")
+
+// Validate a data file against a schema file, picking the schema and the
+// packages it imports (kcl-go's Validate and ValidateOptions).
+let valid = try Kcl.validate(
+    dataFile: "deployment.json",
+    schemaFile: "schemas/deployment.k",
+    options: ValidateOptions(
+        schema: "Deployment", format: "json", externalPkgs: ["k8s=/path/to/k8s"]))
 ```
+
+`ValidateOptions` mirrors kcl-go's: `schema` (the first schema of the code
+when unset), `attributeName`, `format` (YAML, which accepts JSON as well,
+when unset; the `format` argument of `validate(code:data:format:options:)`
+wins over it) and `externalPkgs` (`"name=path"`).
+`validate(dataFile:schemaFile:options:)` hands the schema file to the runtime
+by path, so its imports resolve relative to it and, inside a `kcl.mod`
+package, the declarations of its sibling files are visible too; a missing
+data or schema file throws `KclError`. Both functions return `false` when the
+data does not match the schema, and also when the schema code fails to
+compile, e.g. for an unknown `schema`. The runtime's explanation is the
+`errMessage` of `API().validateCode(_:)`.
 
 ## Plugins (host callbacks)
 

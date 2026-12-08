@@ -137,6 +137,43 @@ final class KclFacadeTests: XCTestCase {
         }
     }
 
+    // MARK: - Source map
+
+    func testSourcemapIsEmptyWithoutTheOption() throws {
+        XCTAssertEqual("", try Kcl.run("a = 1").sourcemap)
+    }
+
+    // kcl-go's WithSourcemapOutput: the runtime returns the map and records
+    // the requested path as its `file` entry, but writes nothing to it.
+    func testSourcemapOutputReturnsTheMap() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let path = "\(dir)/schema.k.map"
+        var options = KclOptions()
+        options.sourcemapOutput = path
+        let result = try Kcl.runFiles(["test_data/schema.k"], options: options)
+        XCTAssertEqual(2, result.get("app.replicas") as? Int)
+        let map = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(result.sourcemap.utf8)) as? [String: Any])
+        XCTAssertEqual(3, map["version"] as? Int)
+        XCTAssertEqual(path, map["file"] as? String)
+        let sources = try XCTUnwrap(map["sources"] as? [String])
+        XCTAssertEqual(1, sources.count)
+        XCTAssertTrue(sources[0].hasSuffix("schema.k"), "unexpected sources: \(sources)")
+        XCTAssertNotNil(map["mappings"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+    }
+
+    // The map covers the YAML output, so a JSON-only run returns none.
+    func testSourcemapIsEmptyForJsonFormat() throws {
+        var options = KclOptions()
+        options.sourcemapOutput = "main.k.map"
+        options.format = "json"
+        let result = try Kcl.run("a = 1", options: options)
+        XCTAssertEqual(1, result.get("a") as? Int)
+        XCTAssertEqual("", result.sourcemap)
+    }
+
     // MARK: - Errors
 
     // A failing schema check is reported through `err_message` (not a
@@ -189,6 +226,140 @@ final class KclFacadeTests: XCTestCase {
         XCTAssertFalse(
             try Kcl.validate(
                 code: schema, data: #"{"name": "Alice", "age": 200}"#, format: "json"))
+    }
+
+    private static let personAndPet = """
+        schema Person:
+            name: str
+
+        schema Pet:
+            kind: str
+
+        """
+
+    // Without `schema` the data is checked against the first schema.
+    func testValidateSchemaOptionSelectsTheSchema() throws {
+        let pet = #"{"kind": "cat"}"#
+        XCTAssertFalse(try Kcl.validate(code: Self.personAndPet, data: pet))
+        XCTAssertTrue(
+            try Kcl.validate(
+                code: Self.personAndPet, data: pet, options: ValidateOptions(schema: "Pet")))
+        XCTAssertFalse(
+            try Kcl.validate(
+                code: Self.personAndPet, data: pet, options: ValidateOptions(schema: "Person")))
+        XCTAssertFalse(
+            try Kcl.validate(
+                code: Self.personAndPet, data: pet, options: ValidateOptions(schema: "Missing")))
+    }
+
+    // The data is assigned to `attributeName` in the generated program, so a
+    // name the code already defines is rejected.
+    func testValidateAttributeNameOption() throws {
+        let code = "value = 1\n\nschema Pet:\n    kind: str\n"
+        let pet = #"{"kind": "cat"}"#
+        XCTAssertFalse(
+            try Kcl.validate(
+                code: code, data: pet,
+                options: ValidateOptions(schema: "Pet", attributeName: "value")))
+        XCTAssertTrue(
+            try Kcl.validate(
+                code: code, data: pet,
+                options: ValidateOptions(schema: "Pet", attributeName: "pet")))
+    }
+
+    // `options.format` picks the data format; the `format` argument wins.
+    func testValidateFormatOption() throws {
+        let yamlPet = "kind: cat\n"
+        let asJson = ValidateOptions(schema: "Pet", format: "json")
+        XCTAssertTrue(
+            try Kcl.validate(
+                code: Self.personAndPet, data: yamlPet, options: ValidateOptions(schema: "Pet")))
+        XCTAssertFalse(try Kcl.validate(code: Self.personAndPet, data: yamlPet, options: asJson))
+        XCTAssertTrue(
+            try Kcl.validate(
+                code: Self.personAndPet, data: yamlPet, format: "yaml", options: asJson))
+    }
+
+    // `externalPkgs` resolves the packages the schema code imports.
+    func testValidateExternalPkgsOption() throws {
+        let bbb = swiftPackageRoot().appendingPathComponent(
+            "test_data/get_schema_ty_under_path/bbb")
+        let code = "import bbb\n\nschema Owner:\n    pet: bbb.B\n"
+        let data = #"{"pet": {"n": "x", "name": "rex"}}"#
+        XCTAssertFalse(
+            try Kcl.validate(code: code, data: data, options: ValidateOptions(schema: "Owner")))
+        XCTAssertTrue(
+            try Kcl.validate(
+                code: code, data: data,
+                options: ValidateOptions(schema: "Owner", externalPkgs: ["bbb=\(bbb.path)"])))
+    }
+
+    // The schema file is passed by path, so its relative imports resolve.
+    func testValidateFileResolvesImportsRelativeToTheSchemaFile() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        try "type Port = int\n".write(
+            toFile: "\(dir)/helper.k", atomically: true, encoding: .utf8)
+        try "import .helper\n\nschema Service:\n    port: helper.Port\n".write(
+            toFile: "\(dir)/service.k", atomically: true, encoding: .utf8)
+        try "port: 80\n".write(toFile: "\(dir)/service.yaml", atomically: true, encoding: .utf8)
+        XCTAssertTrue(
+            try Kcl.validate(dataFile: "\(dir)/service.yaml", schemaFile: "\(dir)/service.k"))
+        try "port: \"80\"\n".write(
+            toFile: "\(dir)/service.yaml", atomically: true, encoding: .utf8)
+        XCTAssertFalse(
+            try Kcl.validate(dataFile: "\(dir)/service.yaml", schemaFile: "\(dir)/service.k"))
+    }
+
+    // Inside a `kcl.mod` package, the declarations of the schema file's
+    // sibling files are visible.
+    func testValidateFileSeesTheKclModPackageOfTheSchemaFile() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let pkg = "\(dir)/pkg"
+        try FileManager.default.createDirectory(atPath: pkg, withIntermediateDirectories: true)
+        try "[package]\nname = \"pkg\"\nversion = \"0.0.1\"\n".write(
+            toFile: "\(pkg)/kcl.mod", atomically: true, encoding: .utf8)
+        try "schema App:\n    name: str\n    replicas: Replicas\n".write(
+            toFile: "\(pkg)/app.k", atomically: true, encoding: .utf8)
+        try "type Replicas = int\n".write(
+            toFile: "\(pkg)/types.k", atomically: true, encoding: .utf8)
+        let options = ValidateOptions(schema: "App", format: "json")
+        try #"{"name": "web", "replicas": 2}"#.write(
+            toFile: "\(dir)/app.json", atomically: true, encoding: .utf8)
+        XCTAssertTrue(
+            try Kcl.validate(
+                dataFile: "\(dir)/app.json", schemaFile: "\(pkg)/app.k", options: options))
+        try #"{"name": "web", "replicas": "two"}"#.write(
+            toFile: "\(dir)/app.json", atomically: true, encoding: .utf8)
+        XCTAssertFalse(
+            try Kcl.validate(
+                dataFile: "\(dir)/app.json", schemaFile: "\(pkg)/app.k", options: options))
+    }
+
+    // The runtime reports a missing schema file as a failed validation,
+    // which `false` cannot tell apart from invalid data, so a missing schema
+    // file throws, and so does a missing data file.
+    func testValidateFileThrowsForMissingFiles() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        try "name: a\n".write(toFile: "\(dir)/data.yaml", atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(
+            try Kcl.validate(dataFile: "\(dir)/data.yaml", schemaFile: "\(dir)/missing.k")
+        ) { error in
+            guard case KclError.runtime(let message) = error else {
+                return XCTFail("expected KclError.runtime, got \(error)")
+            }
+            XCTAssertTrue(message.contains("missing.k"), "unexpected message: \(message)")
+        }
+        XCTAssertThrowsError(
+            try Kcl.validate(dataFile: "\(dir)/missing.yaml", schemaFile: "test_data/schema.k")
+        ) { error in
+            guard case KclError.runtime(let message) = error else {
+                return XCTFail("expected KclError.runtime, got \(error)")
+            }
+            XCTAssertTrue(message.contains("missing.yaml"), "unexpected message: \(message)")
+        }
     }
 
     // MARK: - Settings files

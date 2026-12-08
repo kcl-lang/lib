@@ -28,16 +28,52 @@ public enum Kcl {
   }
 
   /// Validate `data` against the schema defined in `code` in memory, using
-  /// the `ValidateCode` RPC. Returns the runtime's success flag; a validation
-  /// failure returns `false` rather than throwing.
-  public static func validate(code: String, data: String, format: String = "yaml") throws
-    -> Bool
-  {
+  /// the `ValidateCode` RPC (kcl-go's `ValidateCode`). `options` picks the
+  /// schema, the attribute name and the external packages `code` imports.
+  /// `data` is read as `format` (`"json"` or `"yaml"`), else as
+  /// `options.format`, else as YAML, which accepts JSON as well.
+  ///
+  /// Returns the runtime's success flag: data that does not satisfy the
+  /// schema returns `false` rather than throwing, and so does `code` that
+  /// fails to compile, e.g. for an unknown `options.schema`. The runtime's
+  /// explanation is the `errMessage` of `API().validateCode(_:)`.
+  public static func validate(
+    code: String, data: String, format: String? = nil,
+    options: ValidateOptions = ValidateOptions()
+  ) throws -> Bool {
     var args = ValidateCodeArgs()
     args.code = code
     args.data = data
-    args.format = format
-    return try API().validateCode(args).success
+    return try runValidation(args, format: format, options: options)
+  }
+
+  /// Validate the data in `dataFile` against the schema in `schemaFile`,
+  /// mirroring kcl-go's `Validate`. The schema file is handed to the runtime
+  /// by path, so its imports resolve relative to it and, inside a `kcl.mod`
+  /// package, the declarations of its sibling files are visible too.
+  /// `options` works as in `validate(code:data:format:options:)`; the data
+  /// is read as YAML unless `options.format` says otherwise.
+  ///
+  /// - Throws: `KclError` when `dataFile` cannot be read or `schemaFile`
+  ///   does not exist. The runtime would report a missing schema file as a
+  ///   failed validation, which `false` cannot tell apart from invalid data.
+  public static func validate(
+    dataFile: String, schemaFile: String, options: ValidateOptions = ValidateOptions()
+  ) throws -> Bool {
+    let data: String
+    do {
+      data = try String(contentsOfFile: dataFile, encoding: .utf8)
+    } catch {
+      throw KclError.runtime(
+        "failed to read data file \(dataFile): \(error.localizedDescription)")
+    }
+    guard FileManager.default.fileExists(atPath: schemaFile) else {
+      throw KclError.runtime("schema file not found: \(schemaFile)")
+    }
+    var args = ValidateCodeArgs()
+    args.data = data
+    args.file = schemaFile
+    return try runValidation(args, format: nil, options: options)
   }
 
   /// Split a YAML stream into its documents on `---` separator lines
@@ -123,7 +159,7 @@ public enum Kcl {
     if isBlank(resp.yamlResult) && isBlank(resp.jsonResult) {
       return KclResultList(
         results: [], yamlResult: resp.yamlResult, jsonResult: resp.jsonResult,
-        logMessage: resp.logMessage, errMessage: resp.errMessage)
+        logMessage: resp.logMessage, errMessage: resp.errMessage, sourcemap: resp.sourcemap)
     }
 
     let documents = try splitDocuments(resp.yamlResult)
@@ -152,7 +188,7 @@ public enum Kcl {
     }
     return KclResultList(
       results: results, yamlResult: resp.yamlResult, jsonResult: resp.jsonResult,
-      logMessage: resp.logMessage, errMessage: resp.errMessage)
+      logMessage: resp.logMessage, errMessage: resp.errMessage, sourcemap: resp.sourcemap)
   }
 
   /// Parse the runtime's `json_result`. It is usually one compact JSON value
@@ -182,6 +218,19 @@ public enum Kcl {
       lines.append(line)
     }
     return (values, lines)
+  }
+
+  /// Complete `args` from `format` and `options`, then run `ValidateCode`.
+  private static func runValidation(
+    _ args: ValidateCodeArgs, format: String?, options: ValidateOptions
+  ) throws -> Bool {
+    var args = args
+    if let schema = options.schema { args.schema = schema }
+    if let attributeName = options.attributeName { args.attributeName = attributeName }
+    // YAML stays the fallback: the runtime reads an empty format as JSON.
+    args.format = format ?? options.format ?? "yaml"
+    args.externalPkgs = makeExternalPkgs(options.externalPkgs)
+    return try API().validateCode(args).success
   }
 }
 
@@ -251,6 +300,12 @@ public struct KclOptions {
   /// Output format selector passed to the runtime: "yaml" or "json". When
   /// empty the runtime emits both representations.
   public var format: String?
+  /// Request a Source Map v3 document that maps the generated YAML back to
+  /// the KCL source locations (kcl-go `WithSourcemapOutput`); read it from
+  /// `KclResultList.sourcemap`. The runtime records this path as the map's
+  /// `file` entry and writes no file. The map covers the YAML output, so a
+  /// run with `format: "json"` returns none, and an empty path requests none.
+  public var sourcemapOutput: String?
   /// Sink receiving the runtime's `log_message` output (kcl-go `WithLogger`).
   public var logger: ((String) -> Void)?
   /// Plugin context whose registered methods KCL code may invoke through
@@ -279,8 +334,38 @@ public struct KclOptions {
     self.debug = nil
     self.errorFormat = nil
     self.format = nil
+    self.sourcemapOutput = nil
     self.logger = nil
     self.pluginContext = nil
+  }
+}
+
+/// Options for `Kcl.validate(code:data:format:options:)` and
+/// `Kcl.validate(dataFile:schemaFile:options:)`, mirroring kcl-go's
+/// `validate.ValidateOptions`.
+public struct ValidateOptions {
+  /// Schema the data is validated against. Unset selects the first schema
+  /// the KCL code defines.
+  public var schema: String?
+  /// Name the data is assigned to in the generated KCL program
+  /// (`kcl vet --attribute_name`).
+  public var attributeName: String?
+  /// Data format, `"json"` or `"yaml"`. Unset reads the data as YAML, which
+  /// accepts JSON as well.
+  public var format: String?
+  /// External packages the schema code imports, in `name=path` form (the
+  /// `-E` flag). Entries without an `=` separator (or with an empty name)
+  /// are ignored, as in `KclOptions.externalPkgs`.
+  public var externalPkgs: [String]
+
+  public init(
+    schema: String? = nil, attributeName: String? = nil, format: String? = nil,
+    externalPkgs: [String] = []
+  ) {
+    self.schema = schema
+    self.attributeName = attributeName
+    self.format = format
+    self.externalPkgs = externalPkgs
   }
 }
 
@@ -310,6 +395,7 @@ private struct KclOptionBag {
   var debug: Int32?
   var errorFormat: String?
   var format: String?
+  var sourcemapOutput: String?
   var logger: ((String) -> Void)?
 
   /// Populate the bag from settings files via the `LoadSettingsFiles` RPC,
@@ -363,12 +449,7 @@ private struct KclOptionBag {
     }
     overrides.append(contentsOf: o.overrides)
     selectors.append(contentsOf: o.selectors)
-    for (name, path) in parseKeyValueList(o.externalPkgs) {
-      var pkg = ExternalPkg()
-      pkg.pkgName = name
-      pkg.pkgPath = path
-      externalPkgs.append(pkg)
-    }
+    externalPkgs.append(contentsOf: makeExternalPkgs(o.externalPkgs))
     if let v = o.disableNone { disableNone = v }
     if let v = o.includeSchemaTypePath { includeSchemaTypePath = v }
     if o.fullTypePath { fullTypePath = true }
@@ -383,6 +464,7 @@ private struct KclOptionBag {
     if let v = o.debug { debug = v ? 1 : 0 }
     if let v = o.errorFormat { errorFormat = v }
     if let v = o.format { format = v }
+    if let v = o.sourcemapOutput { sourcemapOutput = v }
     if let logger = o.logger { self.logger = logger }
   }
 
@@ -412,6 +494,7 @@ private struct KclOptionBag {
     if let v = debug { a.debug = v }
     if let v = errorFormat { a.errorFormat = v }
     if let v = format { a.format = v }
+    if let v = sourcemapOutput { a.sourcemapOutput = v }
     return a
   }
 }
@@ -424,6 +507,17 @@ private func parseKeyValueList(_ list: [String]) -> [(String, String)] {
       return nil
     }
     return (String(kv[kv.startIndex..<idx]), String(kv[kv.index(after: idx)...]))
+  }
+}
+
+/// Build the proto `ExternalPkg` list from `name=path` strings (the `-E`
+/// flag), skipping the entries `parseKeyValueList` skips.
+private func makeExternalPkgs(_ list: [String]) -> [ExternalPkg] {
+  parseKeyValueList(list).map { name, path in
+    var pkg = ExternalPkg()
+    pkg.pkgName = name
+    pkg.pkgPath = path
+    return pkg
   }
 }
 
@@ -522,6 +616,9 @@ public struct KclResultList: RandomAccessCollection {
   /// Error message produced by the run; empty on success (a non-empty value
   /// would have been thrown as `KclError`).
   public let errMessage: String
+  /// The Source Map v3 document requested with `KclOptions.sourcemapOutput`
+  /// (kcl-go `KCLResultList.GetSourcemap`); empty when none was requested.
+  public let sourcemap: String
 
   public var count: Int { results.count }
   public var isEmpty: Bool { results.isEmpty }
