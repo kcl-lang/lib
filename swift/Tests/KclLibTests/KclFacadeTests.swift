@@ -109,6 +109,23 @@ final class KclFacadeTests: XCTestCase {
         XCTAssertTrue(logged.contains("hello-log"), "expected print output in log, got: \(logged)")
     }
 
+    // kcl-go's ExecResultToKCLResult writes the log before it raises
+    // `err_message`, so a failed run keeps its `print()` output.
+    func testLoggerReceivesLogMessageOfAFailedRun() throws {
+        var options = KclOptions()
+        var logged = ""
+        options.logger = { logged += $0 }
+        XCTAssertThrowsError(
+            try Kcl.run("print(\"before\")\nassert False, \"boom\"", options: options)
+        ) { error in
+            guard case KclError.runtime(let message) = error else {
+                return XCTFail("expected KclError.runtime, got \(error)")
+            }
+            XCTAssertTrue(message.contains("boom"), "unexpected error message: \(message)")
+        }
+        XCTAssertEqual("before\n", logged)
+    }
+
     // MARK: - runFiles
 
     func testRunFiles() throws {
@@ -307,6 +324,116 @@ final class KclFacadeTests: XCTestCase {
         // Anything but a comment after the separator is an error (kcl-go
         // semantics).
         XCTAssertThrowsError(try Kcl.splitDocuments("a: 1\n--- oops\nb: 2"))
+    }
+
+    // MARK: - Multi-document streams
+
+    // The JSON stream of a `manifests.yaml_stream` only carries mappings, so a
+    // `None` document has no value of its own and must not take the next
+    // document's.
+    func testStreamDocumentsAfterNoneKeepTheirOwnValues() throws {
+        let code = """
+            import manifests
+
+            deployment = {kind = "Deployment", replicas = 2}
+            enableService = False
+            service = {kind = "Service", port = 80}
+            configMap = {kind = "ConfigMap", data = {a = "b"}}
+
+            manifests.yaml_stream([deployment, service if enableService else None, configMap, [1, 2]])
+            """
+        let result = try Kcl.run(code)
+        XCTAssertEqual(4, result.count)
+        XCTAssertEqual("Deployment", result[0].get("kind") as? String)
+        XCTAssertEqual(2, result[0].get("replicas") as? Int)
+        XCTAssertEqual("null", result[1].yamlString())
+        XCTAssertNil(result[1].value)
+        XCTAssertEqual("", result[1].jsonString())
+        XCTAssertEqual("ConfigMap", result[2].get("kind") as? String)
+        XCTAssertEqual("b", result[2].get("data.a") as? String)
+        XCTAssertTrue(result[2].jsonString().contains("ConfigMap"))
+        XCTAssertEqual("- 1\n- 2", result[3].yamlString())
+        XCTAssertNil(result[3].value)
+        XCTAssertThrowsError(try result[3].toList()) { error in
+            guard case KclError.runtime(let message) = error else {
+                return XCTFail("expected KclError.runtime, got \(error)")
+            }
+            XCTAssertTrue(message.contains("no JSON"), "unexpected message: \(message)")
+        }
+    }
+
+    // The runtime emits one JSON value for every mapping inside a list
+    // document, nested lists included. A list document takes none of them,
+    // even when the counts happen to agree, and they create no extra results.
+    func testStreamListDocumentsDoNotTakeTheMappingsInsideThem() throws {
+        let agree = try Kcl.run("import manifests\nmanifests.yaml_stream([[{a = 1}], {b = 2}])")
+        XCTAssertEqual(2, agree.count)
+        XCTAssertEqual("- a: 1", agree[0].yamlString())
+        XCTAssertNil(agree[0].value)
+        XCTAssertEqual(2, agree[1].get("b") as? Int)
+        XCTAssertNil(agree[1].get("a"))
+
+        let nested = try Kcl.run(
+            "import manifests\nmanifests.yaml_stream([[[{a = 1}, 2], {b = 2}], {c = 3}])")
+        XCTAssertEqual(2, nested.count)
+        XCTAssertNil(nested[0].value)
+        XCTAssertEqual(3, nested[1].get("c") as? Int)
+        XCTAssertEqual(["c"], (nested[1].value as? [String: Any])?.keys.sorted())
+    }
+
+    func testStreamMixingMappingsListsScalarsAndNone() throws {
+        let result = try Kcl.run(
+            """
+            import manifests
+            manifests.yaml_stream([{a = 1}, None, {b = 2}, [{c = 3}], "s", "x: y", {d = 4}])
+            """)
+        XCTAssertEqual(
+            ["a: 1", "null", "b: 2", "- c: 3", "s", "'x: y'", "d: 4"],
+            result.map { $0.yamlString() })
+        XCTAssertEqual(1, result[0].get("a") as? Int)
+        XCTAssertNil(result[1].value)
+        XCTAssertEqual(2, result[2].get("b") as? Int)
+        XCTAssertNil(result[3].value)
+        XCTAssertNil(result[4].value)
+        // A quoted scalar that looks like a mapping is still a scalar.
+        XCTAssertNil(result[5].value)
+        XCTAssertEqual(4, result[6].get("d") as? Int)
+    }
+
+    // The runtime writes a key that holds a line break as a `? ` complex key,
+    // so such a mapping must still be read as a mapping.
+    func testComplexKeyMappingsKeepTheirValues() throws {
+        let stream = try Kcl.run(
+            "import manifests\nmanifests.yaml_stream([None, {\"a\\nb\" = 1}])")
+        XCTAssertEqual(2, stream.count)
+        XCTAssertNil(stream[0].value)
+        XCTAssertTrue(stream[1].yamlString().hasPrefix("? "), stream[1].yamlString())
+        XCTAssertEqual(1, (stream[1].value as? [String: Any])?["a\nb"] as? Int)
+
+        var options = KclOptions()
+        options.selectors = ["x"]
+        let selected = try Kcl.run("x = {\"a\\nb\" = 1}", options: options)
+        XCTAssertEqual(1, selected.count)
+        XCTAssertEqual(1, (selected.first?.value as? [String: Any])?["a\nb"] as? Int)
+    }
+
+    // A JSON-only run has no YAML documents to pair: one result per JSON
+    // value. A YAML-only run keeps every document, none with a value.
+    func testStreamWithFormatJsonOrYaml() throws {
+        let code = "import manifests\nmanifests.yaml_stream([{a = 1}, None, {b = 2}])"
+        var json = KclOptions()
+        json.format = "json"
+        let fromJson = try Kcl.run(code, options: json)
+        XCTAssertEqual(2, fromJson.count)
+        XCTAssertEqual(1, fromJson[0].get("a") as? Int)
+        XCTAssertEqual(2, fromJson[1].get("b") as? Int)
+        XCTAssertEqual("", fromJson[1].yamlString())
+
+        var yaml = KclOptions()
+        yaml.format = "yaml"
+        let fromYaml = try Kcl.run(code, options: yaml)
+        XCTAssertEqual(["a: 1", "null", "b: 2"], fromYaml.map { $0.yamlString() })
+        XCTAssertTrue(fromYaml.allSatisfy { $0.value == nil })
     }
 
     // MARK: - Helpers

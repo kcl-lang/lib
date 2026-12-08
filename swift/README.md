@@ -43,6 +43,13 @@ With `includeSchemaTypePath` on, the facade rewrites `_type` attributes to
 their short name (`bbb.B` → `B`), mirroring kcl-go's `DefaultHooks`; pass
 `fullTypePath: true` to keep the qualified paths.
 
+In a multi-document `manifests.yaml_stream`, the runtime's JSON stream only
+holds mappings: one for each mapping document and one for each mapping inside
+a list document. Every mapping document gets its own value, while list,
+scalar and `None` documents keep their `yamlString()` and have a `nil`
+`value`, as in a YAML-only run (`format: "yaml"`). The `logger` receives the
+`print()` output of a failed run too, before `KclError` is thrown.
+
 ```swift
 // Validate data against a schema in memory (ValidateCode RPC).
 let ok = try Kcl.validate(
