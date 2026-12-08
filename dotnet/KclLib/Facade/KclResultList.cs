@@ -8,19 +8,22 @@ using System.Text.Json;
 /// run, mirroring kcl-go's <c>KCLResultList</c>. A multi-document program
 /// (several input files or several <c>WithCode</c> sources) yields one entry
 /// per YAML document; the raw runtime output stays available through
-/// <see cref="GetRawJsonResult"/> / <see cref="GetRawYamlResult"/>.
+/// <see cref="GetRawJsonResult"/> / <see cref="GetRawYamlResult"/>, and a
+/// requested source map through <see cref="GetSourcemap"/>.
 /// </summary>
 public class KclResultList : IReadOnlyList<KclResult>
 {
     private readonly IReadOnlyList<KclResult> results;
     private readonly string rawJsonResult;
     private readonly string rawYamlResult;
+    private readonly string sourcemap;
 
-    internal KclResultList(IReadOnlyList<KclResult> results, string rawJsonResult, string rawYamlResult)
+    internal KclResultList(IReadOnlyList<KclResult> results, string rawJsonResult, string rawYamlResult, string sourcemap)
     {
         this.results = results;
         this.rawJsonResult = rawJsonResult;
         this.rawYamlResult = rawYamlResult;
+        this.sourcemap = sourcemap;
     }
 
     /// <summary>Number of documents in the result.</summary>
@@ -70,6 +73,13 @@ public class KclResultList : IReadOnlyList<KclResult>
 
     /// <summary>The unmodified <c>yaml_result</c> payload returned by the runtime (documents separated by <c>---</c>).</summary>
     public string GetRawYamlResult() => rawYamlResult;
+
+    /// <summary>
+    /// The Source Map v3 document requested with
+    /// <see cref="KclOptions.WithSourcemapOutput"/>, mirroring kcl-go's
+    /// <c>KCLResultList.GetSourcemap</c>; empty when none was requested.
+    /// </summary>
+    public string GetSourcemap() => sourcemap;
 
     private KclResult RequireFirst()
     {

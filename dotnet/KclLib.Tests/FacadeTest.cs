@@ -1,5 +1,7 @@
 namespace KclLib.Tests;
 
+using System.Text.Json;
+using KclLib.API;
 using KclLib.Facade;
 
 [TestClass]
@@ -255,6 +257,122 @@ public class FacadeTest
 
         var unsorted = Kcl.Run("z = 1\na = 2\nm = 3");
         CollectionAssert.AreEqual(new[] { "z", "a", "m" }, unsorted.ToMap().Keys.ToList());
+    }
+
+    // ------------------------------------------------------------------
+    // Logger, print_override_ast, fast_eval and source maps
+    // ------------------------------------------------------------------
+
+    [TestMethod]
+    public void TestWithLoggerReceivesPrintOutput()
+    {
+        var log = new StringWriter();
+        var result = Kcl.Run("print(\"hello\")\na = 1", KclOptions.WithLogger(log));
+        Assert.AreEqual("hello\n", log.ToString());
+        Assert.AreEqual(1L, result.First()!.Get("a"));
+
+        // The output is written before the evaluation error is raised.
+        var failedLog = new StringWriter();
+        Assert.ThrowsException<KclException>(
+            () => Kcl.Run("print(\"before\")\nassert False", KclOptions.WithLogger(failedLog)));
+        Assert.AreEqual("before\n", failedLog.ToString());
+    }
+
+    [TestMethod]
+    public void TestWithPrintOverridesASTWritesOverridesBack()
+    {
+        string dir = NewTempDir();
+        try
+        {
+            var main = Path.Combine(dir, "main.k");
+            File.WriteAllText(main, "a = 1\n");
+
+            // Without the flag the override only changes the result.
+            var plain = Kcl.RunFiles(new[] { main }, KclOptions.WithOverrides("a=2"));
+            Assert.AreEqual(2L, plain.First()!.Get("a"));
+            Assert.AreEqual("a = 1\n", File.ReadAllText(main));
+
+            // A later false wins over an earlier true.
+            Kcl.RunFiles(
+                new[] { main },
+                KclOptions.WithOverrides("a=2"),
+                KclOptions.WithPrintOverridesAST(true),
+                KclOptions.WithPrintOverridesAST(false));
+            Assert.AreEqual("a = 1\n", File.ReadAllText(main));
+
+            var printed = Kcl.RunFiles(
+                new[] { main },
+                KclOptions.WithOverrides("a=2"),
+                KclOptions.WithPrintOverridesAST(true));
+            Assert.AreEqual(2L, printed.First()!.Get("a"));
+            Assert.AreEqual("a = 2\n", File.ReadAllText(main));
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [TestMethod]
+    public void TestWithFastEval()
+    {
+        var result = Kcl.Run(
+            "schema A:\n    x: int = 1\n    y: int = x * 2\n\na = A {x = 3}\nb = [i * 2 for i in range(3)]",
+            KclOptions.WithFastEval(true));
+        Assert.AreEqual(6L, result.First()!.Get("a.y"));
+        Assert.AreEqual(4L, result.First()!.Get("b.2"));
+    }
+
+    [TestMethod]
+    public void TestWithSourcemapOutput()
+    {
+        var path = Path.Combine(parentDirectory, "test_data", "schema.k");
+        Assert.AreEqual("", Kcl.RunFiles(new[] { path }).GetSourcemap());
+
+        var result = Kcl.RunFiles(new[] { path }, KclOptions.WithSourcemapOutput("schema.k.map"));
+        Assert.AreEqual(2L, result.First()!.Get("app.replicas"));
+        using var sourcemap = JsonDocument.Parse(result.GetSourcemap());
+        Assert.AreEqual(3, sourcemap.RootElement.GetProperty("version").GetInt32());
+        Assert.AreEqual("schema.k.map", sourcemap.RootElement.GetProperty("file").GetString());
+        var sources = sourcemap.RootElement.GetProperty("sources");
+        Assert.AreEqual(1, sources.GetArrayLength());
+        StringAssert.EndsWith(sources[0].GetString(), "schema.k");
+
+        // The map covers the YAML output, so a JSON-only run has none.
+        var jsonOnly = Kcl.RunFiles(
+            new[] { path },
+            KclOptions.WithSourcemapOutput("schema.k.map"),
+            KclOptions.WithFormat("json"));
+        Assert.AreEqual(2L, jsonOnly.First()!.Get("app.replicas"));
+        Assert.AreEqual("", jsonOnly.GetSourcemap());
+
+        // A result without documents keeps the map too.
+        var empty = Kcl.ExecResultToKclResult(new ExecProgramResult { Sourcemap = "{\"version\":3}" }, null);
+        Assert.AreEqual(0, empty.Count);
+        Assert.AreEqual("{\"version\":3}", empty.GetSourcemap());
+    }
+
+    [TestMethod]
+    public void TestNewOptionsMaterialise()
+    {
+        var unset = new KclOptionBag().ToExecProgramArgs();
+        Assert.IsFalse(unset.PrintOverrideAst);
+        Assert.IsFalse(unset.FastEval);
+        Assert.IsFalse(unset.HasSourcemapOutput);
+
+        var bag = new KclOptionBag();
+        KclOptions.WithPrintOverridesAST(true).Apply(bag);
+        KclOptions.WithFastEval(true).Apply(bag);
+        KclOptions.WithSourcemapOutput("out.map").Apply(bag);
+        var args = bag.ToExecProgramArgs();
+        Assert.IsTrue(args.PrintOverrideAst);
+        Assert.IsTrue(args.FastEval);
+        Assert.IsTrue(args.HasSourcemapOutput);
+        Assert.AreEqual("out.map", args.SourcemapOutput);
+
+        // Like the other flags, the last value given wins.
+        KclOptions.WithFastEval(false).Apply(bag);
+        Assert.IsFalse(bag.ToExecProgramArgs().FastEval);
     }
 
     // ------------------------------------------------------------------
