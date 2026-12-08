@@ -214,10 +214,18 @@ object Kcl {
 
     /**
      * Turn an [ExecProgramResult] into a [KCLResultList], mirroring kcl-go's
-     * `ExecResultToKCLResult`: a non-empty `err_message` becomes an exception;
-     * the document list is built by splitting `yaml_result` on `---`
-     * separators while the decoded values come from the runtime JSON stream
-     * (with a YAML per-document fallback).
+     * `ExecResultToKCLResult`: a non-empty `err_message` becomes an
+     * exception, and the document list is built by splitting `yaml_result`
+     * on `---` separators.
+     *
+     * The values come from the runtime JSON stream when it lines up with the
+     * documents. In a multi-document run the stream only carries mappings:
+     * one for each mapping document and one for each mapping inside a list
+     * document, while `None`, lists and scalars of a `manifests.yaml_stream`
+     * appear in `yaml_result` alone. So the values are paired with the
+     * documents by position only when they line up (see [pairsByPosition]);
+     * otherwise every document is decoded from its own YAML, as kcl-go does
+     * for all documents.
      */
     internal fun execResultToKCLResult(resp: ExecProgramResult): KCLResultList {
         if (resp.errMessage.isNotEmpty()) {
@@ -228,18 +236,36 @@ object Kcl {
         if (json.isBlank()) {
             return KCLResultList(emptyList(), json, yaml, resp.sourcemap)
         }
-        val documents = splitDocuments(yaml)
+        val documents = splitDocuments(yaml).filter { it.isNotBlank() }
         val values = parseJsonStream(json)
-        val count = maxOf(documents.size, values.size)
-        val results = (0 until count).mapNotNull { i ->
-            val document = documents.getOrNull(i)
-            if (document != null && document.isBlank() && i >= values.size) {
-                return@mapNotNull null
-            }
-            val value = values.getOrNull(i) ?: parseYamlDocument(document)
-            KCLResult(value, document)
+        val results = when {
+            documents.isEmpty() -> values.map { KCLResult(it, null) }
+            pairsByPosition(documents, values) ->
+                documents.zip(values) { document, value -> KCLResult(value, document) }
+            else -> documents.map { KCLResult(parseYamlDocument(it), it) }
         }
         return KCLResultList(results, json, yaml, resp.sourcemap)
+    }
+
+    /**
+     * Whether the JSON stream values belong to the documents at the same
+     * positions: their counts agree and no list document is paired with
+     * anything but a list. The stream of a `manifests.yaml_stream` holds the
+     * mappings found inside a list document, but never the list itself, so
+     * with a list of mappings in the stream the counts can agree while a
+     * document is paired with another one's value.
+     */
+    private fun pairsByPosition(documents: List<String>, values: List<Any?>): Boolean =
+        documents.size == values.size &&
+            documents.indices.none { isListDocument(documents[it]) && values[it] !is List<*> }
+
+    /**
+     * Whether a YAML document emitted by the runtime is a list: its first
+     * line opens a block or flow sequence.
+     */
+    private fun isListDocument(document: String): Boolean {
+        val line = document.lines().firstOrNull { it.isNotBlank() } ?: return false
+        return line == "-" || line.startsWith("- ") || line.startsWith("[")
     }
 
     /**
@@ -289,7 +315,7 @@ object Kcl {
             return null
         }
         return try {
-            KclSettingsFile.YAML.load<Any>(document)
+            KclSettingsFile.yaml().load<Any>(document)
         } catch (e: RuntimeException) {
             throw KclException("failed to parse KCL YAML document: ${e.message}", e)
         }

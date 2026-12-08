@@ -8,7 +8,8 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 
 /**
  * Structured view of one configuration document produced by a KCL run. The parsed value (a {@code Map}, {@code List} or
- * scalar decoded from the runtime JSON stream) plus the raw YAML document the runtime emitted for it.
+ * scalar decoded from the runtime JSON stream, or from the document's YAML when the stream has no value for it) plus
+ * the raw YAML document the runtime emitted for it.
  */
 public final class KCLResult {
     private final Object result;
