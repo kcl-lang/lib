@@ -325,6 +325,146 @@ public class FacadeTest
     }
 
     // ------------------------------------------------------------------
+    // Multi-document streams: each document gets its own value
+    // ------------------------------------------------------------------
+
+    [TestMethod]
+    public void TestRunMixedStreamDocuments()
+    {
+        // The JSON stream only holds the three mappings.
+        var result = Kcl.Run(
+            "import manifests\nmanifests.yaml_stream([{a = 1}, None, {b = 2}, [1, 2], \"s\", {c = 3}])");
+        CollectionAssert.AreEqual(
+            new[] { "a: 1", "null", "b: 2", "- 1\n- 2", "s", "c: 3" },
+            result.Select(r => r.YamlString()).ToList());
+        Assert.AreEqual(1L, result[0].Get("a"));
+        Assert.IsNull(result[1].Value);
+        Assert.AreEqual(2L, result[2].Get("b"));
+        CollectionAssert.AreEqual(new List<object?> { 1L, 2L }, result[3].ToList());
+        Assert.AreEqual("s", result[4].Value);
+        Assert.AreEqual(3L, result[5].Get("c"));
+
+        // A scalar ahead of a mapping.
+        var scalarFirst = Kcl.Run("import manifests\nmanifests.yaml_stream([1, {a = 1}])");
+        Assert.AreEqual(2, scalarFirst.Count);
+        Assert.AreEqual(1L, scalarFirst[0].Value);
+        Assert.AreEqual(1L, scalarFirst[1].Get("a"));
+    }
+
+    [TestMethod]
+    public void TestRunStreamListsHoldingMappings()
+    {
+        // The JSON stream also holds each mapping inside a list document, so
+        // it has more values than there are documents.
+        var nested = Kcl.Run("import manifests\nmanifests.yaml_stream([[{a = 1}, {b = 2}], {c = 3}])");
+        Assert.AreEqual(2, nested.Count);
+        Assert.AreEqual(2, nested[0].ToList().Count);
+        Assert.AreEqual(1L, nested[0].Get("0.a"));
+        Assert.AreEqual(2L, nested[0].Get("1.b"));
+        Assert.AreEqual(3L, nested[1].Get("c"));
+
+        // The counts agree, but the list document's JSON value would be {a: 1}.
+        var sameCount = Kcl.Run("import manifests\nmanifests.yaml_stream([[{a = 1}], {b = 2}])");
+        Assert.AreEqual(2, sameCount.Count);
+        Assert.AreEqual(1, sameCount[0].ToList().Count);
+        Assert.AreEqual(1L, sameCount[0].Get("0.a"));
+        Assert.AreEqual(2L, sameCount[1].Get("b"));
+
+        // A lone list document holding a mapping.
+        var lone = Kcl.Run("import manifests\nmanifests.yaml_stream([[1, {a = 1}]])");
+        Assert.AreEqual(1, lone.Count);
+        Assert.AreEqual(1L, lone[0].Get("0"));
+        Assert.AreEqual(1L, lone[0].Get("1.a"));
+    }
+
+    [TestMethod]
+    public void TestRunStreamDocumentsDecodedFromYamlKeepTheirTypes()
+    {
+        // With the None, the mapping is decoded from its YAML. It must come
+        // out the same as from its JSON.
+        const string mapping =
+            "{a = 1, b = 1.5, c = \"1\", d = True, e = None, f = \"yes\", g = [1, \"x\"], h = {i = \"a: b\"}, j = \"l1\\nl2\"}";
+        var fromJson = Kcl.Run("import manifests\nmanifests.yaml_stream([" + mapping + "])");
+        var fromYaml = Kcl.Run("import manifests\nmanifests.yaml_stream([" + mapping + ", None])");
+        Assert.AreEqual(2, fromYaml.Count);
+        Assert.AreEqual(fromJson[0].JsonString(), fromYaml[0].JsonString());
+        Assert.AreEqual(1L, fromYaml[0].Get("a"));
+        Assert.AreEqual(1.5, fromYaml[0].Get("b"));
+        Assert.AreEqual("1", fromYaml[0].Get("c"));
+        Assert.AreEqual(true, fromYaml[0].Get("d"));
+        Assert.AreEqual("yes", fromYaml[0].Get("f"));
+        Assert.AreEqual("a: b", fromYaml[0].Get("h.i"));
+        Assert.AreEqual("l1\nl2", fromYaml[0].Get("j"));
+    }
+
+    [TestMethod]
+    public void TestRunKeepsJsonValuesThatLineUp()
+    {
+        // A list picked with a path selector.
+        var selected = Kcl.Run("a = [1, {b = 2}]", KclOptions.WithSelectors("a"));
+        Assert.AreEqual(1, selected.Count);
+        Assert.AreEqual(2L, selected.First()!.Get("1.b"));
+
+        // A stream of mappings, and a lone scalar document.
+        var mappings = Kcl.Run("import manifests\nmanifests.yaml_stream([{a = 1}, {b = 2}])");
+        Assert.AreEqual(1L, mappings[0].Get("a"));
+        Assert.AreEqual(2L, mappings[1].Get("b"));
+        Assert.AreEqual("s", Kcl.Run("import manifests\nmanifests.yaml_stream([\"s\"])").First()!.Value);
+
+        // A JSON-only run gives one result per JSON value.
+        var jsonOnly = Kcl.Run(
+            "import manifests\nmanifests.yaml_stream([{a = 1}, {b = 2}])",
+            KclOptions.WithFormat("json"));
+        Assert.AreEqual(2, jsonOnly.Count);
+        Assert.AreEqual("", jsonOnly[1].YamlString());
+        Assert.AreEqual(2L, jsonOnly[1].Get("b"));
+    }
+
+    [TestMethod]
+    public void TestExecResultToKclResultPairing()
+    {
+        // The values come from json_result when they line up with the documents...
+        var paired = Wrap("a: 1\n---\nb: 2", "{\"a\": 10}\n{\"b\": 20}");
+        Assert.AreEqual(10L, paired[0].Get("a"));
+        Assert.AreEqual(20L, paired[1].Get("b"));
+
+        // ...and from each document's YAML when they don't.
+        var withNull = Wrap("a: 1\n---\nnull\n---\nb: 2", "{\"a\": 1}\n{\"b\": 2}");
+        Assert.AreEqual(3, withNull.Count);
+        Assert.AreEqual(1L, withNull[0].Get("a"));
+        Assert.IsNull(withNull[1].Value);
+        Assert.AreEqual(2L, withNull[2].Get("b"));
+
+        // Extra JSON values add no results without a document.
+        var longerJson = Wrap("- a: 1\n- b: 2\n---\nc: 3", "{\"a\": 1}\n{\"b\": 2}\n{\"c\": 3}");
+        Assert.AreEqual(2, longerJson.Count);
+        Assert.AreEqual(2, longerJson[0].ToList().Count);
+        Assert.AreEqual(3L, longerJson[1].Get("c"));
+    }
+
+    [TestMethod]
+    public void TestYamlRootShape()
+    {
+        Assert.AreEqual(YamlShape.Mapping, YamlObjectTree.RootShape("a: 1\nb:\n- 2"));
+        Assert.AreEqual(YamlShape.Mapping, YamlObjectTree.RootShape("{}"));
+        // The runtime writes long keys as explicit (`? `) keys.
+        Assert.AreEqual(YamlShape.Mapping, YamlObjectTree.RootShape("? " + new string('k', 2000) + "\n: 1"));
+        Assert.AreEqual(YamlShape.Sequence, YamlObjectTree.RootShape("- a: 1\n- 2"));
+        Assert.AreEqual(YamlShape.Sequence, YamlObjectTree.RootShape("[]"));
+        Assert.AreEqual(YamlShape.Scalar, YamlObjectTree.RootShape("null"));
+        Assert.AreEqual(YamlShape.Scalar, YamlObjectTree.RootShape("'a: b'"));
+        Assert.AreEqual(YamlShape.Scalar, YamlObjectTree.RootShape("'- x'"));
+        Assert.AreEqual(YamlShape.Scalar, YamlObjectTree.RootShape("|-\n  a: b\n  - c"));
+        Assert.AreEqual(YamlShape.Scalar, YamlObjectTree.RootShape(""));
+    }
+
+    static KclResultList Wrap(string yamlResult, string jsonResult)
+    {
+        var resp = new KclLib.API.ExecProgramResult { YamlResult = yamlResult, JsonResult = jsonResult };
+        return Kcl.ExecResultToKclResult(resp, null);
+    }
+
+    // ------------------------------------------------------------------
     // Settings files
     // ------------------------------------------------------------------
 

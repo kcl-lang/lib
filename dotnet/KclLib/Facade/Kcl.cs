@@ -90,6 +90,13 @@ public static class Kcl
     /// corresponding <c>json_result</c> line (falling back to the YAML
     /// fallback reader when the runtime only emitted YAML).
     /// </summary>
+    /// <remarks>
+    /// The documents only take the <c>json_result</c> lines by position when
+    /// those lines are the documents' values (see
+    /// <see cref="PairsByPosition"/>). Otherwise each document is decoded
+    /// from its own YAML, which kcl-go does for every document. A JSON-only
+    /// run gives one result per <c>json_result</c> line.
+    /// </remarks>
     internal static KclResultList ExecResultToKclResult(ExecProgramResult resp, TextWriter? logger)
     {
         if (logger != null && !string.IsNullOrEmpty(resp.LogMessage))
@@ -118,24 +125,75 @@ public static class Kcl
             }
         }
 
-        var results = new List<KclResult>();
-        int count = Math.Max(documents.Count, jsonLines.Count);
-        for (int i = 0; i < count; i++)
+        var values = new List<object?>(jsonLines.Count);
+        foreach (var line in jsonLines)
         {
-            string yamlDoc = i < documents.Count ? documents[i] : "";
-            string? jsonDoc = i < jsonLines.Count ? jsonLines[i] : null;
-            object? value;
-            if (jsonDoc != null)
+            using var json = JsonDocument.Parse(line);
+            values.Add(KclResult.FromJson(json.RootElement));
+        }
+
+        var results = new List<KclResult>();
+        if (documents.Count == 0)
+        {
+            // A JSON-only run, such as WithFormat("json").
+            for (int i = 0; i < values.Count; i++)
             {
-                value = KclResult.FromJson(JsonDocument.Parse(jsonDoc).RootElement);
+                results.Add(new KclResult(values[i], "", jsonLines[i]));
             }
-            else
+        }
+        else if (PairsByPosition(documents, values))
+        {
+            for (int i = 0; i < documents.Count; i++)
             {
-                value = YamlObjectTree.Parse(yamlDoc);
+                results.Add(new KclResult(values[i], documents[i], jsonLines[i]));
             }
-            results.Add(new KclResult(value, yamlDoc, jsonDoc));
+        }
+        else
+        {
+            // A YAML-only run, or a stream whose JSON values don't line up
+            // with its documents.
+            foreach (var document in documents)
+            {
+                results.Add(new KclResult(YamlObjectTree.Parse(document), document, null));
+            }
         }
         return new KclResultList(results, jsonResult, yamlResult);
+    }
+
+    /// <summary>
+    /// Whether the JSON <paramref name="values"/> are the values of the YAML
+    /// <paramref name="documents"/> in order: there is one value per document,
+    /// and each has the shape (mapping, list or scalar) of its document. This
+    /// holds for a single-document run and for a stream of mappings, but not
+    /// for a <c>manifests.yaml_stream</c> with other documents. Its JSON
+    /// stream only holds mappings: one for each mapping document and one for
+    /// each mapping inside a list document, with nested lists flattened.
+    /// <c>None</c>, list and scalar documents have no value of their own.
+    /// </summary>
+    private static bool PairsByPosition(List<string> documents, List<object?> values)
+    {
+        if (documents.Count != values.Count)
+        {
+            return false;
+        }
+        for (int i = 0; i < documents.Count; i++)
+        {
+            if (YamlObjectTree.RootShape(documents[i]) != ShapeOf(values[i]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static YamlShape ShapeOf(object? value)
+    {
+        return value switch
+        {
+            Dictionary<string, object?> => YamlShape.Mapping,
+            List<object?> => YamlShape.Sequence,
+            _ => YamlShape.Scalar,
+        };
     }
 
     /// <summary>

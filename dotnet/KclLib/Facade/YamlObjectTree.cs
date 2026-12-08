@@ -7,8 +7,8 @@ using YamlDotNet.Serialization;
 
 /// <summary>
 /// YAML facade for the two untyped parsing needs of <c>KclLib.Facade</c>:
-/// the fallback reader for YAML-only <c>ExecProgramResult</c> documents and
-/// the values inside <c>kcl_options</c> entries. Both consume the generic
+/// the fallback reader for <c>ExecProgramResult</c> documents without JSON
+/// and the values inside <c>kcl_options</c> entries. Both consume the generic
 /// object tree produced here — nested <see cref="Dictionary{TKey,TValue}"/> /
 /// <see cref="List{T}"/> structures with scalar leaves typed exactly like
 /// kcl-go's <c>yaml.v3</c> unmarshalling into <c>any</c>: quoted scalars stay
@@ -37,6 +37,29 @@ internal static class YamlObjectTree
     public static T Deserialize<T>(string text)
     {
         return Deserializer.Deserialize<T>(text);
+    }
+
+    /// <summary>
+    /// The shape of the root node of the YAML document <paramref name="text"/>.
+    /// Only the parser events up to the first node are read; the document is
+    /// not decoded. An empty document is a (null) scalar.
+    /// </summary>
+    public static YamlShape RootShape(string text)
+    {
+        var parser = new Parser(new StringReader(text));
+        while (parser.MoveNext())
+        {
+            switch (parser.Current)
+            {
+                case MappingStart:
+                    return YamlShape.Mapping;
+                case SequenceStart:
+                    return YamlShape.Sequence;
+                case Scalar:
+                    return YamlShape.Scalar;
+            }
+        }
+        return YamlShape.Scalar;
     }
 
     private sealed class ObjectTreeNodeDeserializer : INodeDeserializer
@@ -136,4 +159,12 @@ internal static class YamlObjectTree
             return value;
         }
     }
+}
+
+/// <summary>The shape of a YAML node: a scalar, a mapping or a sequence.</summary>
+internal enum YamlShape
+{
+    Scalar,
+    Mapping,
+    Sequence,
 }

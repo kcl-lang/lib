@@ -6,9 +6,11 @@ using System.Text.Json;
 /// One evaluated configuration document. Mirrors kcl-go's <c>KCLResult</c>:
 /// the document is held as a plain object tree (nested
 /// <see cref="Dictionary{TKey,TValue}"/> / <see cref="List{T}"/> / scalars)
-/// parsed with <see cref="System.Text.Json"/>, with dotted-key access via
-/// <see cref="Get(string)"/> and structural conversions via
-/// <see cref="ToMap"/> / <see cref="ToList"/>.
+/// parsed with <see cref="System.Text.Json"/> from the runtime's JSON, or
+/// from the document's own YAML when the run has no JSON for it (a YAML-only
+/// run, or a <c>manifests.yaml_stream</c> that is not only mappings), with
+/// dotted-key access via <see cref="Get(string)"/> and structural
+/// conversions via <see cref="ToMap"/> / <see cref="ToList"/>.
 /// </summary>
 public class KclResult
 {
