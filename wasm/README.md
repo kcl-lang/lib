@@ -153,8 +153,24 @@ const inst = await load();
 
 // Inline code; options are a single plain object.
 const result = run(inst, "a = {replicas = 2}", { selectors: ["a"] });
-console.log(result.get("a.replicas")); // 2
+console.log(result.get("replicas")); // 2
 console.log(result.yamlResult); // raw runtime output, untouched
+
+// A multi-document stream: one KclDocument per `---` separated document.
+const stream = run(
+  inst,
+  `import manifests
+
+manifests.yaml_stream([{kind = "Deployment"}, {kind = "Service"}])`
+);
+stream.documents.map((doc) => doc.get("kind")); // ["Deployment", "Service"]
+
+// The print() output, and a source map of the generated YAML.
+const logged = run(inst, 'print("hello")\na = 1', {
+  logger: process.stdout, // or any (message) => void function
+  sourcemapOutput: "main.k.map",
+});
+logged.sourcemap; // '{"version":3,"file":"main.k.map",...}'
 
 // Files from the WASI sandbox filesystem, with kcl.yaml settings as the
 // base and explicit options winning.
@@ -172,12 +188,38 @@ kcl.run("a = 1");
 ```
 
 `run` / `runFiles` are synchronous and throw `KclError` on any failure
-(`error.code` carries the runtime diagnostic code, e.g. `"E1001"`).
-`KclResult` exposes the raw `yamlResult` / `jsonResult` / `logMessage` /
-`errMessage` strings plus `get("a.b.c")` dotted-path access (integer
-segments index into lists, e.g. `"a.0.b"`) and `toObject()`. Settings files
-are resolved by the `LoadSettingsFiles` RPC against the sandbox filesystem —
-no YAML parser is bundled.
+(`error.code` carries the runtime diagnostic code, e.g. `"E1001"`). They
+return one `KclResult` for the run, which exposes:
+
+- the raw `yamlResult` / `jsonResult` / `logMessage` / `errMessage`
+  strings, and `sourcemap` (`""` unless the run set `sourcemapOutput`);
+- `documents`: the run's documents in order, as `KclDocument` objects with
+  `value`, `yamlString`, `jsonString`, `get(...)`, `toObject()` and
+  `toList()`. A plain run has one document, a `manifests.yaml_stream` has
+  one per `---` separated document, and a `format: "json"` run has one per
+  JSON value;
+- `get("a.b.c")` dotted-path access (integer segments index into lists,
+  e.g. `"a.0.b"`) and `toObject()` on the run's only document. On a
+  multi-document run they throw `KclError`; read `documents` instead.
+
+The runtime's JSON stream only carries the mappings of a multi-document
+stream. So a list, scalar or `None` document of a `manifests.yaml_stream`
+has no `value` (it is `undefined`), and `get` / `toObject` / `toList` on it
+throw `KclError`; read its `yamlString` instead.
+
+Two run options mirror kcl-go's `WithLogger` and `WithSourcemapOutput`:
+
+- `logger` receives the run's `print()` output: a function, or any object
+  with a `write(message)` method, such as `process.stdout`. It is called
+  before a failed run throws, so the output printed before a failing
+  `assert` is kept.
+- `sourcemapOutput` requests a Source Map v3 document for the generated
+  YAML, read through `result.sourcemap`. The runtime records the path as
+  the map's `file` entry and writes no file. The map covers the YAML
+  output, so a `format: "json"` run returns none.
+
+Settings files are resolved by the `LoadSettingsFiles` RPC against the
+sandbox filesystem — no YAML parser is bundled.
 
 Differences from the Node.js facade, imposed by the WASM sandbox:
 
