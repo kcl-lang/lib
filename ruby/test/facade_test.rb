@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
 require "minitest/autorun"
+require "json"
+require "stringio"
+require "tmpdir"
 
 require "kcl_lib"
 
@@ -8,6 +11,9 @@ class FacadeTest < Minitest::Test
   # `api_test.rb` defines a top-level TEST_FILE constant; keep this one
   # class-local to avoid the "already initialized constant" warning.
   SCHEMA_FILE = "./test_data/schema.k"
+  SETTINGS_DIR = "./test_data/facade_settings"
+  SETTINGS_FILE = "./test_data/facade_settings/kcl.yaml"
+  SETTINGS_FLAGS_FILE = "./test_data/facade_settings/kcl_flags.yaml"
 
   # -------------------------------------------------------------------------
   # Kcl.run / Kcl.run_files
@@ -197,6 +203,175 @@ class FacadeTest < Minitest::Test
     results = KclLib::Kcl.run_files(TEST_FILE)
     assert_kind_of Array, results
     assert_kind_of KclLib::KclResult, results.map(&:itself).first
+  end
+
+  def test_result_list_raw_results_and_log_message
+    results = KclLib::Kcl.run("print(\"hello\")\na = 1")
+    assert_equal "a: 1", results.raw_yaml_result
+    assert_equal '{"a": 1}', results.raw_json_result
+    assert_equal "hello\n", results.log_message
+  end
+
+  def test_result_list_without_documents_keeps_the_reply
+    results = KclLib::Kcl.run("a = 1", compile_only: true)
+    assert_empty results
+    assert_equal "", results.raw_yaml_result
+    assert_equal "", results.log_message
+    assert_equal "", results.sourcemap
+  end
+
+  # -------------------------------------------------------------------------
+  # :settings (kcl.yaml files, kcl-go WithSettings)
+  # -------------------------------------------------------------------------
+
+  def test_run_files_with_settings
+    results = KclLib::Kcl.run_files([], settings: SETTINGS_FILE, work_dir: SETTINGS_DIR)
+    assert_equal 1, results.length
+    result = results.first
+    # `files` names the entry file, `kcl_options` feed option(), the
+    # override applies and `disable_none` drops `empty`.
+    assert_equal "prod", result.get_str("app.env")
+    assert_equal 3, result.get_int("app.replicas")
+    assert_equal "from-settings", result.get_str("app.name")
+    refute result.to_map.key?("empty")
+  end
+
+  def test_settings_accepts_an_array
+    results = KclLib::Kcl.run_files([], settings: [SETTINGS_FILE], work_dir: SETTINGS_DIR)
+    assert_equal "prod", results.first.get_str("app.env")
+  end
+
+  def test_settings_maps_every_flag
+    args = KclLib::Options.build(code: "a = 1", settings: SETTINGS_FLAGS_FILE)
+    assert_equal "json", args.format
+    assert_equal ["app"], args.path_selector.to_a
+    assert args.strict_range_check
+    assert args.sort_keys
+    assert args.show_hidden
+    assert args.include_schema_type_path
+    assert args.fast_eval
+    assert_equal 2, args.verbose
+    assert_equal 1, args.debug
+  end
+
+  def test_settings_come_before_explicit_list_options
+    args = KclLib::Options.build(
+      settings: SETTINGS_FILE, work_dir: SETTINGS_DIR,
+      files: "extra.k", overrides: ["app.replicas=7"], args: ["env=staging"]
+    )
+    assert_equal File.realpath("main.k", SETTINGS_DIR), File.realpath(args.k_filename_list[0])
+    assert_equal "extra.k", args.k_filename_list[1]
+    assert_equal ['app.name="from-settings"', "app.replicas=7"], args.overrides.to_a
+    # The runtime renders the `kcl_options` values as KCL literals.
+    assert_equal [%w[env "prod"], %w[replicas 3], %w[env staging]],
+                 args.args.map { |arg| [arg.name, arg.value] }
+  end
+
+  def test_explicit_options_win_over_settings
+    results = KclLib::Kcl.run_files(
+      [], settings: SETTINGS_FILE, work_dir: SETTINGS_DIR, disable_none: false, overrides: ["app.replicas=7"]
+    )
+    result = results.first
+    # An explicit `false` turns the file's flag back off.
+    assert result.to_map.key?("empty")
+    # Both the file's override and the explicit one apply.
+    assert_equal "from-settings", result.get_str("app.name")
+    assert_equal 7, result.get_int("app.replicas")
+
+    scalars = KclLib::Options.build(code: "a = 1", settings: SETTINGS_FLAGS_FILE, format: "yaml", sort_keys: false)
+    assert_equal "yaml", scalars.format
+    refute scalars.sort_keys
+  end
+
+  def test_explicit_args_win_over_settings_options_for_their_key_only
+    results = KclLib::Kcl.run_files([], settings: SETTINGS_FILE, work_dir: SETTINGS_DIR, args: ["env=staging"])
+    assert_equal "staging", results.first.get_str("app.env")
+    assert_equal 3, results.first.get_int("app.replicas")
+  end
+
+  def test_settings_missing_file_raises
+    error = assert_raises(KclLib::KclError) do
+      KclLib::Kcl.run("a = 1", settings: "./test_data/facade_settings/missing.yaml")
+    end
+    assert_match(/no such file/, error.message)
+  end
+
+  def test_settings_invalid_file_raises
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "kcl.yaml")
+      File.write(path, "kcl_cli_configs: [unclosed\n")
+      error = assert_raises(KclLib::KclError) { KclLib::Kcl.run("a = 1", settings: path) }
+      assert_match(/invalid setting file format/, error.message)
+    end
+  end
+
+  def test_settings_rejects_non_string
+    assert_raises(KclLib::KclError) { KclLib::Kcl.run("a = 1", settings: 42) }
+  end
+
+  # -------------------------------------------------------------------------
+  # :logger (kcl-go WithLogger)
+  # -------------------------------------------------------------------------
+
+  def test_logger_writes_print_output_to_an_io
+    io = StringIO.new
+    results = KclLib::Kcl.run("print(\"hello\")\na = 1", logger: io)
+    assert_equal "hello\n", io.string
+    assert_equal 1, results.first.get("a")
+  end
+
+  def test_logger_calls_a_callable
+    messages = []
+    KclLib::Kcl.run("print(\"hello\")\na = 1", logger: ->(message) { messages << message })
+    assert_equal ["hello\n"], messages
+  end
+
+  def test_logger_receives_the_log_of_a_failed_run
+    io = StringIO.new
+    error = assert_raises(KclLib::KclError) do
+      KclLib::Kcl.run("print(\"before\")\nassert False, \"boom\"", logger: io)
+    end
+    assert_equal "before\n", io.string
+    assert_match(/boom/, error.message)
+  end
+
+  def test_logger_is_not_called_without_log_output
+    KclLib::Kcl.run("a = 1", logger: ->(message) { flunk "unexpected log #{message.inspect}" })
+  end
+
+  def test_logger_rejects_objects_without_write_or_call
+    error = assert_raises(KclLib::KclError) { KclLib::Kcl.run("a = 1", logger: 42) }
+    assert_match(/logger must respond to #write or #call/, error.message)
+  end
+
+  # -------------------------------------------------------------------------
+  # :sourcemap_output / :fast_eval
+  # -------------------------------------------------------------------------
+
+  def test_sourcemap_output
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "schema.k.map")
+      results = KclLib::Kcl.run_files(TEST_FILE, sourcemap_output: path)
+      sourcemap = JSON.parse(results.sourcemap)
+      assert_equal 3, sourcemap["version"]
+      assert_equal path, sourcemap["file"]
+      assert_equal [File.realpath(TEST_FILE)], sourcemap["sources"].map { |source| File.realpath(source) }
+      refute_empty sourcemap["mappings"]
+    end
+  end
+
+  def test_sourcemap_is_empty_without_the_option
+    assert_equal "", KclLib::Kcl.run_files(TEST_FILE).sourcemap
+  end
+
+  def test_sourcemap_is_empty_for_json_output
+    assert_equal "", KclLib::Kcl.run_files(TEST_FILE, sourcemap_output: "schema.k.map", format: "json").sourcemap
+  end
+
+  def test_fast_eval
+    assert KclLib::Options.build(code: "a = 1", fast_eval: true).fast_eval
+    refute KclLib::Options.build(code: "a = 1").fast_eval
+    assert_equal 2, KclLib::Kcl.run_files(TEST_FILE, fast_eval: true).first.get("app.replicas")
   end
 
   # -------------------------------------------------------------------------

@@ -76,6 +76,7 @@ snake_case:
 | `:code` | `String`, `Array<String>` | in-memory KCL source |
 | `:files` | `String`, `Array<String>` | KCL files to evaluate |
 | `:work_dir` | `String` | working directory for relative paths |
+| `:settings` | `String`, `Array<String>` | `kcl.yaml` settings files, see [Settings files](#settings-files) |
 | `:args` | `Array<String>`, `Array<Hash>` | `["env=prod"]` or `[{name: "env", value: "prod"}]`; malformed specs are skipped |
 | `:overrides` | `Array<String>` | `-p`-style override specs |
 | `:path_selector` | `Array<String>` | `-S`-style path selectors |
@@ -88,9 +89,71 @@ snake_case:
 | `:include_schema_type_path` | `Boolean` | fully qualify schema type names |
 | `:strict_range_check` | `Boolean` | reject out-of-range values |
 | `:compile_only` | `Boolean` | type-check without evaluating |
+| `:fast_eval` | `Boolean` | use the runtime's fast evaluation mode |
 | `:print_override_ast` | `Boolean` | print the override AST |
 | `:verbose` | `Integer` | verbosity level |
 | `:debug` | `Integer` | debug level |
+| `:sourcemap_output` | `String` | request a source map, see [Source maps](#source-maps) |
+| `:logger` | IO-like, `#call` | receives the run's log output, see [Logging](#logging) |
+
+#### Settings files
+
+`:settings` takes one or more `kcl.yaml` files, like kcl-go's `WithSettings`. The runtime loads
+them and they form the base of the run. Explicit options then add to the file's lists (`files`,
+`overrides`, `path_selector`, `kcl_options`) or replace its other values. So `disable_none: false`
+turns a file's `disable_none: true` back off, and `args: ["env=staging"]` wins over the file's
+`env` option while its other options still apply.
+
+```yaml
+# deploy/kcl.yaml
+kcl_cli_configs:
+  files:
+    - main.k
+  overrides:
+    - app.replicas=3
+kcl_options:
+  - key: env
+    value: prod
+```
+
+```ruby
+KclLib::Kcl.run_files([], settings: "deploy/kcl.yaml", work_dir: "deploy")
+KclLib::Kcl.run_files([], settings: "deploy/kcl.yaml", work_dir: "deploy", args: ["env=staging"])
+```
+
+- Relative `files` entries resolve against `:work_dir` (default: the current directory). The
+  settings file paths themselves are relative to the current directory.
+- As in kcl-go, a file can only turn a flag on. Its `output` sets `:format`. `package_maps` is not
+  read, so pass those packages as `:external_pkgs`.
+- The runtime reads in-memory code as the content of the input files, in order. So `run(code,
+  settings: ...)` evaluates `code` in place of the first file the settings file lists.
+- A missing or invalid settings file raises `KclLib::KclError`.
+
+#### Logging
+
+The output of KCL `print()` calls goes to the run's log. `:logger` receives it: an IO-like object
+(`$stdout`, a `StringIO`, a `File`) is written to, and anything else that responds to `call` is
+called with the text. It also receives the log of a failed run, before `KclLib::KclError` is
+raised.
+
+```ruby
+KclLib::Kcl.run('print("hello")', logger: $stdout)                  # prints "hello"
+KclLib::Kcl.run('print("hello")', logger: ->(text) { log.info(text) })
+KclLib::Kcl.run('print("hello")').log_message                       # => "hello\n"
+```
+
+#### Source maps
+
+`:sourcemap_output` asks the runtime for a [Source Map v3](https://tc39.es/source-map/) document
+that links the lines of the YAML output back to the KCL source, like kcl-go's
+`WithSourcemapOutput`. Read it from `KclResultList#sourcemap`, which is empty when no map was
+requested. The runtime records the path as the map's `file` entry and does not write the file. A
+run with `format: "json"` returns no map.
+
+```ruby
+results = KclLib::Kcl.run_files("main.k", sourcemap_output: "main.k.map")
+JSON.parse(results.sourcemap)["version"]   # => 3
+```
 
 #### Results
 
@@ -111,6 +174,17 @@ result.get_bool("app.enabled")
 
 result.to_map                    # the whole document as a Hash
 result.yaml_document             # the raw YAML text of this document
+```
+
+The list itself keeps the parts of the runtime's reply that belong to the whole run:
+
+```ruby
+results = KclLib::Kcl.run_files("./test_data/schema.k")
+
+results.raw_yaml_result          # the whole YAML output (kcl-go GetRawYamlResult)
+results.raw_json_result          # the whole JSON output (kcl-go GetRawJsonResult)
+results.log_message              # what the run logged, e.g. print() output
+results.sourcemap                # see Source maps
 ```
 
 #### Validation

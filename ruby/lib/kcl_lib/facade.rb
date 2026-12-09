@@ -28,7 +28,8 @@ module KclLib
 
     # Multi-file variant of {.run} (kcl-go `RunFiles`).
     #
-    # @param paths [Array<String>, String] KCL files to evaluate
+    # @param paths [Array<String>, String] KCL files to evaluate; may be
+    #   empty when the `:settings` files list the input files
     # @param options [Hash] option overrides (see {KclLib::Options})
     # @return [KclLib::KclResultList]
     # @raise [KclLib::KclError] when the run reports a non-empty `err_message`
@@ -108,13 +109,31 @@ module KclLib
     #
     # @api private
     # @return [KclLib::KclResultList]
-    def self.exec(code: nil, files: nil, **options)
+    def self.exec(code: nil, files: nil, logger: nil, **options)
+      # Checked before the run, so a bad logger does not cost an evaluation.
+      sink = log_sink(logger)
       args = Options.build(
         code: code,
         files: files,
         **options
       )
-      wrap_result(API.new.exec_program(args))
+      wrap_result(API.new.exec_program(args), logger: sink)
+    end
+
+    # Turn the `:logger` option into a callable taking the log text: an
+    # IO-like object (`$stdout`, a `StringIO`, a `File`) is written to,
+    # anything else that responds to `call` (a lambda, a `Method`) is called.
+    #
+    # @api private
+    # @param logger [#write, #call, nil]
+    # @return [#call, nil]
+    # @raise [KclLib::KclError] when `logger` responds to neither
+    def self.log_sink(logger)
+      return nil if logger.nil?
+      return ->(message) { logger.write(message) } if logger.respond_to?(:write)
+      return logger if logger.respond_to?(:call)
+
+      raise KclError, "options.logger must respond to #write or #call, got #{logger.class}"
     end
 
     # Port of kcl-go's `ExecResultToKCLResult`: raise on `err_message`, pair
@@ -122,13 +141,17 @@ module KclLib
     #
     # @api private
     # @param resp [Com::Kcl::Api::ExecProgramResult]
+    # @param logger [#call, nil] receives the run's `log_message`, if any
     # @return [KclLib::KclResultList]
-    def self.wrap_result(resp)
+    def self.wrap_result(resp, logger: nil)
+      # As in kcl-go, the log goes out before `err_message` is raised, so a
+      # failed run keeps the output of its `print()` calls.
+      logger&.call(resp.log_message) unless resp.log_message.to_s.empty?
       raise KclError, resp.err_message unless resp.err_message.to_s.empty?
 
       yaml_result = resp.yaml_result || ""
       json_result = resp.json_result || ""
-      return KclResultList.new([]) if yaml_result.strip.empty? && json_result.strip.empty?
+      return KclResultList.new([], raw: resp) if yaml_result.strip.empty? && json_result.strip.empty?
 
       documents = split_documents(yaml_result)
       values = parse_json_stream(json_result)
@@ -142,7 +165,7 @@ module KclLib
         json_document = i < values.length ? values[i][1] : nil
         results << KclResult.new(value, document, json_document)
       end
-      KclResultList.new(results)
+      KclResultList.new(results, raw: resp)
     end
   end
 
@@ -345,6 +368,14 @@ module KclLib
   # The documents produced by a run. Array semantics (`length`, indexing,
   # iteration, `map`) over {KclResult} items.
   class KclResultList < Array
+    # @param results [Array<KclLib::KclResult>] the documents
+    # @param raw [Com::Kcl::Api::ExecProgramResult, nil] the reply they were
+    #   read from
+    def initialize(results = [], raw: nil)
+      super(results)
+      @raw = raw
+    end
+
     # The first document, or nil when the run produced none.
     # @return [KclLib::KclResult, nil]
     def first
@@ -356,6 +387,35 @@ module KclLib
     def last
       self[-1]
     end
+
+    # The runtime's `json_result` as a whole, before it was split into
+    # documents (kcl-go `GetRawJsonResult`).
+    # @return [String]
+    def raw_json_result
+      @raw ? @raw.json_result : ""
+    end
+
+    # The runtime's `yaml_result` as a whole, before it was split into
+    # documents (kcl-go `GetRawYamlResult`).
+    # @return [String]
+    def raw_yaml_result
+      @raw ? @raw.yaml_result : ""
+    end
+
+    # What the run logged, e.g. the output of KCL `print()` calls. The
+    # `:logger` option also receives it, and does so when the run fails too.
+    # @return [String]
+    def log_message
+      @raw ? @raw.log_message : ""
+    end
+
+    # The Source Map v3 document requested with the `:sourcemap_output`
+    # option (kcl-go `GetSourcemap`), or an empty string when none was
+    # requested. A run with `format: "json"` returns none.
+    # @return [String]
+    def sourcemap
+      @raw ? @raw.sourcemap : ""
+    end
   end
 
   # Option bag translated into an `ExecProgramArgs`.
@@ -364,19 +424,74 @@ module KclLib
   # `:work_dir, :code, :files, :args, :overrides, :path_selector, :format,
   # :error_format, :sort_keys, :disable_none, :show_hidden,
   # :include_schema_type_path, :strict_range_check, :compile_only,
-  # :print_override_ast, :verbose, :debug, :external_pkgs`
+  # :fast_eval, :print_override_ast, :verbose, :debug, :external_pkgs,
+  # :sourcemap_output`, plus `:settings` (`kcl.yaml` files, see
+  # {.apply_settings}). {KclLib::Kcl.run} also takes `:logger`.
   class Options
     # Build an `ExecProgramArgs` from keyword options.
     #
     # @param code [String, Array<String>, nil] in-memory KCL source
     # @param files [String, Array<String>, nil] KCL files to evaluate
+    # @param settings [String, Array<String>, nil] `kcl.yaml` settings files
     # @return [Com::Kcl::Api::ExecProgramArgs]
-    def self.build(code: nil, files: nil, **options)
+    # @raise [KclLib::KclError] when a settings file cannot be loaded
+    def self.build(code: nil, files: nil, settings: nil, **options)
       args = Com::Kcl::Api::ExecProgramArgs.new
+      apply_settings(args, settings, options[:work_dir])
       apply_code(args, code)
       apply_files(args, files)
       apply_options(args, options)
       args
+    end
+
+    # Use `kcl.yaml` settings files as the base layer of `args`, like
+    # kcl-go's `WithSettings`. They are loaded by the runtime through the
+    # `LoadSettingsFiles` RPC, which resolves relative `files` entries
+    # against `work_dir` (default: the current directory) and renders the
+    # `kcl_options` values as KCL literals. The settings file paths
+    # themselves are relative to the current directory.
+    #
+    # The explicit options are applied afterwards: list options (`:files`,
+    # `:overrides`, `:path_selector`, `:args`) add to the file's entries,
+    # the others replace the file's value. As in kcl-go, a file can only
+    # turn a flag on. Its `output` sets `format`, as in the other facades of
+    # this repository. `package_maps` is not returned by the RPC, so pass
+    # those packages as `:external_pkgs`.
+    #
+    # @api private
+    def self.apply_settings(args, settings, work_dir)
+      files =
+        case settings
+        when nil then []
+        when String then [settings]
+        when Array then settings
+        else raise KclError, "options.settings must be a String or an Array of String, got #{settings.class}"
+        end
+      return if files.empty?
+
+      loaded = API.new.load_settings_files(
+        Com::Kcl::Api::LoadSettingsFilesArgs.new(work_dir: work_dir || ".", files: files)
+      )
+      config = loaded.kcl_cli_configs
+      if config
+        args.k_filename_list.concat(config.files.reject(&:empty?))
+        args.format = config.output unless config.output.empty?
+        args.overrides.concat(config.overrides.reject(&:empty?))
+        args.path_selector.concat(config.path_selector.reject(&:empty?))
+        args.strict_range_check = true if config.strict_range_check
+        args.disable_none = true if config.disable_none
+        args.sort_keys = true if config.sort_keys
+        args.show_hidden = true if config.show_hidden
+        args.include_schema_type_path = true if config.include_schema_type_path
+        args.fast_eval = true if config.fast_eval
+        args.verbose = config.verbose if config.verbose.positive?
+        args.debug = 1 if config.debug
+      end
+      loaded.kcl_options.each do |option|
+        next if option.key.empty?
+
+        args.args << Com::Kcl::Api::Argument.new(name: option.key, value: option.value)
+      end
     end
 
     # @api private
@@ -412,9 +527,11 @@ module KclLib
       args.include_schema_type_path = options[:include_schema_type_path] if options.key?(:include_schema_type_path)
       args.strict_range_check = options[:strict_range_check] if options.key?(:strict_range_check)
       args.compile_only = options[:compile_only] if options.key?(:compile_only)
+      args.fast_eval = options[:fast_eval] if options.key?(:fast_eval)
       args.print_override_ast = options[:print_override_ast] if options.key?(:print_override_ast)
       args.verbose = options[:verbose] if options[:verbose]
       args.debug = options[:debug] if options[:debug]
+      args.sourcemap_output = options[:sourcemap_output] if options[:sourcemap_output]
       apply_args(args, options[:args])
       apply_external_pkgs(args, options[:external_pkgs])
     end
