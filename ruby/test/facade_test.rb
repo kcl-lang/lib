@@ -260,4 +260,84 @@ class FacadeTest < Minitest::Test
   def test_split_documents_handles_crlf
     assert_equal ["a: 1", "b: 2"], KclLib::Kcl.split_documents("a: 1\r\n---\r\nb: 2\r\n")
   end
+
+  # -------------------------------------------------------------------------
+  # Multi-document streams: the JSON stream only holds the mappings
+  # -------------------------------------------------------------------------
+
+  def run_stream(items, **options)
+    KclLib::Kcl.run("import manifests\nmanifests.yaml_stream([#{items}])", **options)
+  end
+
+  def test_stream_documents_after_none_keep_their_own_values
+    results = run_stream('{kind = "Deployment"}, None, {kind = "ConfigMap"}, [1, 2]')
+    assert_equal ["kind: Deployment", "null", "kind: ConfigMap", "- 1\n- 2"], results.map(&:yaml_document)
+    assert_equal [{ "kind" => "Deployment" }, nil, { "kind" => "ConfigMap" }, nil], results.map(&:value)
+    assert_equal ['{"kind": "Deployment"}', nil, '{"kind": "ConfigMap"}', nil], results.map(&:json_document)
+    error = assert_raises(KclLib::KclError) { results.last.to_list }
+    assert_match(/no JSON for this document/, error.message)
+  end
+
+  def test_stream_list_documents_do_not_take_the_mappings_inside_them
+    # The counts agree here (two documents, two JSON values), the shapes do not.
+    results = run_stream("[{a = 1}], {b = 2}")
+    assert_equal [nil, { "b" => 2 }], results.map(&:value)
+
+    # Nested lists are flattened into the JSON stream, and do not add results.
+    results = run_stream("[[{a = 1}], {b = 2}], {c = 3}")
+    assert_equal ["- - a: 1\n- b: 2", "c: 3"], results.map(&:yaml_document)
+    assert_equal [nil, { "c" => 3 }], results.map(&:value)
+
+    results = run_stream("[{a = 1}, {b = 2}]")
+    assert_equal 1, results.length
+    assert_nil results.first.value
+  end
+
+  def test_stream_mixing_mappings_lists_scalars_and_none
+    results = run_stream('"x: y", {a = 1}, 2, None, [{b = 2}, 3], {}, {c = [{d = 4}]}')
+    assert_equal ["'x: y'", "a: 1", "2", "null", "- b: 2\n- 3", "{}", "c:\n- d: 4"], results.map(&:yaml_document)
+    assert_equal [nil, { "a" => 1 }, nil, nil, nil, {}, { "c" => [{ "d" => 4 }] }], results.map(&:value)
+  end
+
+  def test_complex_key_mappings_keep_their_values
+    # The runtime writes a key with a line break, or over 1024 characters
+    # long, as a `? ` complex key.
+    long_key = "k" * 1100
+    results = run_stream("{\"a\\nb\" = 1}, None, {\"#{long_key}\" = 2}")
+    assert_equal [{ "a\nb" => 1 }, nil, { long_key => 2 }], results.map(&:value)
+
+    results = KclLib::Kcl.run("x = {\"a\\nb\" = 1}", path_selector: ["x"])
+    assert_equal [{ "a\nb" => 1 }], results.map(&:value)
+  end
+
+  def test_single_documents_keep_their_json_value
+    assert_equal [[1, 2]], KclLib::Kcl.run("a = [1, 2]", path_selector: ["a"]).map(&:value)
+    assert_equal ["s"], run_stream('"s"').map(&:value)
+    none = run_stream("None").first
+    assert_nil none.value
+    assert_equal "null", none.json_document
+  end
+
+  def test_stream_with_format_json_or_yaml
+    json_only = run_stream("{a = 1}, None, {b = 2}", format: "json")
+    assert_equal ["", ""], json_only.map(&:yaml_document)
+    assert_equal [{ "a" => 1 }, { "b" => 2 }], json_only.map(&:value)
+
+    yaml_only = run_stream("{a = 1}, None, {b = 2}", format: "yaml")
+    assert_equal ["a: 1", "null", "b: 2"], yaml_only.map(&:yaml_document)
+    assert_equal [nil, nil, nil], yaml_only.map(&:value)
+  end
+
+  def test_document_layout_json_indexes
+    layout = KclLib::DocumentLayout
+    assert_equal [0, 1], layout.json_indexes(["a: 1", "- 1"], [{ "a" => 1 }, [1]])
+    # The list's mapping takes a value of its own, between the documents'.
+    assert_equal [0, nil, 2], layout.json_indexes(["a: 1", "- b: 2", "c: 3"], [{ "a" => 1 }, { "b" => 2 }, { "c" => 3 }])
+    # Two mappings but one JSON value: neither gets it.
+    assert_equal [nil, nil], layout.json_indexes(["a: 1", "b: 2"], [{ "a" => 1 }])
+    # A mapping document whose value is not a mapping.
+    assert_equal [nil, nil], layout.json_indexes(["a: 1", "null"], [[1]])
+    # A document that is not YAML.
+    assert_equal [nil, nil], layout.json_indexes(["a: [", "b: 2"], [{ "b" => 2 }])
+  end
 end

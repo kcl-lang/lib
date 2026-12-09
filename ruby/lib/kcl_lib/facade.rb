@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
+require "psych"
 
 module KclLib
   # High-level entry points mirroring kcl-go's `pkg/kcl` package.
@@ -117,8 +118,9 @@ module KclLib
       wrap_result(API.new.exec_program(args))
     end
 
-    # Port of kcl-go's `ExecResultToKCLResult`: raise on `err_message`, pair
-    # YAML documents (split on `---`) with the JSON stream values by position.
+    # Port of kcl-go's `ExecResultToKCLResult`: raise on `err_message`, then
+    # pair the YAML documents (split on `---`) with the values of the JSON
+    # stream that belong to them (see {DocumentLayout.json_indexes}).
     #
     # @api private
     # @param resp [Com::Kcl::Api::ExecProgramResult]
@@ -132,24 +134,116 @@ module KclLib
 
       documents = split_documents(yaml_result)
       values = parse_json_stream(json_result)
-      count = [documents.length, values.length].max
+      if documents.empty?
+        # A JSON-only run (`format: "json"`): one document per JSON value.
+        documents = Array.new(values.length, "")
+        indexes = (0...values.length).to_a
+      else
+        indexes = DocumentLayout.json_indexes(documents, values.map(&:first))
+      end
       results = []
-      count.times do |i|
-        document = i < documents.length ? documents[i] : ""
-        next if document.strip.empty? && i >= values.length
-
-        value = i < values.length ? values[i][0] : nil
-        json_document = i < values.length ? values[i][1] : nil
+      documents.zip(indexes) do |document, index|
+        value, json_document = index ? values[index] : [nil, nil]
         results << KclResult.new(value, document, json_document)
       end
       KclResultList.new(results)
     end
   end
 
+  # Works out which value of the runtime's JSON stream belongs to which YAML
+  # document of a run.
+  #
+  # They line up one to one for a plain run, a value picked with a path
+  # selector and a stream of mappings. The JSON stream of a
+  # `manifests.yaml_stream`, though, holds one value for each mapping
+  # document and one for each mapping inside a list document (nested lists
+  # are flattened), but none for the list itself, and none for a scalar or
+  # `None` unless it is the only document.
+  #
+  # The YAML is only read for the shape of each document, with Psych's node
+  # tree. The values always come from the JSON: Psych reads YAML 1.1, so
+  # loading the documents with it would turn e.g. the float `1e20` into a
+  # string.
+  #
+  # @api private
+  module DocumentLayout
+    module_function
+
+    # The index of each document's value in the JSON stream `values`, or nil
+    # when it has none. Documents and values are paired by position when the
+    # counts agree and every value has its document's shape. Otherwise each
+    # mapping takes its own value, and lists and scalars get none. If that
+    # layout does not add up either, no document gets a value: a missing
+    # value is better than another document's.
+    #
+    # @param documents [Array<String>] the YAML documents of the run
+    # @param values [Array<Object>] the parsed values of the JSON stream
+    # @return [Array<Integer, nil>]
+    def json_indexes(documents, values)
+      nodes = documents.map { |document| root_node(document) }
+      if documents.length == values.length && nodes.zip(values).all? { |node, value| fits?(node, value) }
+        return (0...documents.length).to_a
+      end
+
+      none = Array.new(documents.length)
+      return none if nodes.include?(nil)
+
+      taken = 0
+      indexes = nodes.map do |node|
+        case node
+        when Psych::Nodes::Mapping
+          index = taken
+          taken += 1
+          index
+        when Psych::Nodes::Sequence
+          taken += stream_mappings(node)
+          nil
+        else
+          # A scalar, `None` included, has no value of its own.
+          nil
+        end
+      end
+      matches = taken == values.length && indexes.compact.all? { |index| values[index].is_a?(Hash) }
+      matches ? indexes : none
+    end
+
+    # The root node of the YAML `document`, or nil when it cannot be parsed.
+    def root_node(document)
+      tree = Psych.parse(document)
+      tree ? tree.root : nil
+    rescue Psych::SyntaxError
+      nil
+    end
+
+    # Whether the JSON `value` can be the value of a document whose root is
+    # `node`.
+    def fits?(node, value)
+      case node
+      when Psych::Nodes::Mapping then value.is_a?(Hash)
+      when Psych::Nodes::Sequence then value.is_a?(Array)
+      when Psych::Nodes::Scalar then !value.is_a?(Hash) && !value.is_a?(Array)
+      else false
+      end
+    end
+
+    # How many values the runtime puts in the JSON stream for a list
+    # document of a `manifests.yaml_stream`: one for every item that is a
+    # mapping, looking into nested lists but not into the mappings.
+    def stream_mappings(sequence)
+      sequence.children.sum do |item|
+        case item
+        when Psych::Nodes::Mapping then 1
+        when Psych::Nodes::Sequence then stream_mappings(item)
+        else 0
+        end
+      end
+    end
+  end
+
   # One evaluated configuration document.
   class KclResult
-    # @param value [Object] the parsed JSON value (nil when JSON-only output
-    #   was suppressed, e.g. `format: "yaml"`)
+    # @param value [Object] the parsed JSON value (nil when the runtime
+    #   emitted no JSON for this document, see {#value})
     # @param yaml_document [String] the YAML rendering of this document
     # @param json_document [String, nil] the raw JSON line this value came from
     def initialize(value, yaml_document, json_document)
@@ -166,7 +260,10 @@ module KclLib
     # @return [String, nil]
     attr_reader :json_document
 
-    # The parsed JSON value, or nil when the run emitted YAML only.
+    # The parsed JSON value, or nil when the runtime emitted no JSON for this
+    # document: in a YAML-only run (`format: "yaml"`), and for a list, scalar
+    # or `None` document of a multi-document `manifests.yaml_stream`, whose
+    # JSON stream only holds the mappings. {#yaml_document} still has its YAML.
     # @return [Object, nil]
     attr_reader :value
 
@@ -207,7 +304,7 @@ module KclLib
     # @return [Hash]
     # @raise [KclLib::KclError]
     def to_map
-      raise KclError, "failed to convert result to map: #{type_name}" unless @value.is_a?(Hash)
+      raise KclError, "failed to convert result to map: #{type_name}#{no_json_hint}" unless @value.is_a?(Hash)
 
       @value
     end
@@ -216,7 +313,7 @@ module KclLib
     # @return [Array]
     # @raise [KclLib::KclError]
     def to_list
-      raise KclError, "failed to convert result to list: #{type_name}" unless @value.is_a?(Array)
+      raise KclError, "failed to convert result to list: #{type_name}#{no_json_hint}" unless @value.is_a?(Array)
 
       @value
     end
@@ -283,6 +380,14 @@ module KclLib
     end
 
     private
+
+    # Why a document has no value, for the {#to_map} / {#to_list} errors.
+    def no_json_hint
+      return "" unless @json_document.nil? && !@yaml_document.to_s.empty?
+
+      " (the runtime emitted no JSON for this document: the run was YAML only (format \"yaml\"), " \
+        "or it is a list, scalar or None document of a manifests.yaml_stream; read yaml_document instead)"
+    end
 
     # Walk the dotted path, returning nil as soon as a segment is missing.
     def resolve(path)
