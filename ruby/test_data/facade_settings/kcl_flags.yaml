@@ -1,0 +1,11 @@
+kcl_cli_configs:
+  output: json
+  path_selector:
+    - app
+  strict_range_check: true
+  sort_keys: true
+  show_hidden: true
+  include_schema_type_path: true
+  fast_eval: true
+  verbose: 2
+  debug: true
