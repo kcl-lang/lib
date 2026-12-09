@@ -103,18 +103,20 @@ public enum Kcl {
     return try wrapResult(resp, bag: bag)
   }
 
-  /// Port of kcl-go's `ExecResultToKCLResult`: raise a non-empty
-  /// `err_message`, forward `log_message` to the configured logger, then
-  /// pair the YAML documents (split on `---`) with the values of the JSON
-  /// result stream by position.
+  /// Port of kcl-go's `ExecResultToKCLResult`: forward `log_message` to the
+  /// configured logger, raise a non-empty `err_message`, then pair the YAML
+  /// documents (split on `---`) with the values of the JSON result stream
+  /// (see `DocumentLayout.jsonIndexes`).
   private static func wrapResult(_ resp: ExecProgramResult, bag: KclOptionBag) throws
     -> KclResultList
   {
-    if !resp.errMessage.isEmpty {
-      throw KclError.runtime(resp.errMessage)
-    }
+    // As in kcl-go, the log goes out before `err_message` is raised, so a
+    // failing run keeps its `print()` output.
     if let logger = bag.logger, !resp.logMessage.isEmpty {
       logger(resp.logMessage)
+    }
+    if !resp.errMessage.isEmpty {
+      throw KclError.runtime(resp.errMessage)
     }
 
     let isBlank = { (s: String) in
@@ -128,11 +130,21 @@ public enum Kcl {
 
     let documents = try splitDocuments(resp.yamlResult)
     let stream = parseJsonStream(resp.jsonResult)
+    let yamlDocs: [String]
+    let indexes: [Int?]
+    if documents.isEmpty {
+      // A JSON-only run (`format: "json"`): one document per JSON value.
+      yamlDocs = Array(repeating: "", count: stream.values.count)
+      indexes = Array(stream.values.indices)
+    } else {
+      yamlDocs = documents
+      indexes = DocumentLayout.jsonIndexes(documents, stream.values)
+    }
     var results: [KclResult] = []
-    for i in 0..<max(documents.count, stream.values.count) {
-      var yamlDoc = i < documents.count ? documents[i] : ""
-      var jsonDoc = i < stream.lines.count ? stream.lines[i] : nil
-      var value: Any? = i < stream.values.count ? stream.values[i] : nil
+    for (document, index) in zip(yamlDocs, indexes) {
+      var yamlDoc = document
+      var jsonDoc = index.map { stream.lines[$0] }
+      var value: Any? = index.map { stream.values[$0] }
       if let v = value, bag.includeSchemaTypePath == true, !bag.fullTypePath {
         // kcl-go's DefaultHooks: with include_schema_type_path (and no full
         // type path requested) every `_type` attribute is rewritten to its
@@ -141,11 +153,6 @@ public enum Kcl {
         value = TypeAttributeHook.rewrite(v)
         jsonDoc = FacadeJson.string(value)
         yamlDoc = YamlEmitter.render(value)
-      }
-      if value == nil && jsonDoc == nil
-        && yamlDoc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      {
-        continue
       }
       results.append(
         KclResult(value: value, yamlDocument: yamlDoc, jsonDocument: jsonDoc))
@@ -432,8 +439,10 @@ private func parseKeyValueList(_ list: [String]) -> [(String, String)] {
 /// One evaluated configuration document, mirroring kcl-go's `KCLResult`.
 public struct KclResult {
   /// The parsed document value (nested `[String: Any]` / `[Any]` / scalars),
-  /// or `nil` when the run was YAML-only (`format: "yaml"`); use
-  /// `yamlString()` in that case.
+  /// or `nil` when the runtime emitted no JSON for this document: in a
+  /// YAML-only run (`format: "yaml"`), and for the list, scalar and `None`
+  /// documents of a multi-document `manifests.yaml_stream`, whose JSON stream
+  /// only carries the mappings. Use `yamlString()` in that case.
   public let value: Any?
 
   let yamlDocument: String
@@ -480,9 +489,7 @@ public struct KclResult {
   ///   was available to navigate).
   public func toMap() throws -> [String: Any] {
     guard let value = value else {
-      throw KclError.runtime(
-        "failed to convert result to map: the runtime emitted YAML only (format \"yaml\");"
-          + " drop the format option or read yamlString() instead")
+      throw KclError.runtime("failed to convert result to map: \(noJsonHint)")
     }
     guard let map = value as? [String: Any] else {
       throw KclError.runtime("failed to convert result to map: got \(typeName(of: value))")
@@ -493,9 +500,7 @@ public struct KclResult {
   /// The document as a list, mirroring kcl-go's `KCLResult.ToList`.
   public func toList() throws -> [Any] {
     guard let value = value else {
-      throw KclError.runtime(
-        "failed to convert result to list: the runtime emitted YAML only (format \"yaml\");"
-          + " drop the format option or read yamlString() instead")
+      throw KclError.runtime("failed to convert result to list: \(noJsonHint)")
     }
     guard let list = value as? [Any] else {
       throw KclError.runtime("failed to convert result to list: got \(typeName(of: value))")
@@ -548,6 +553,219 @@ public struct KclResultList: RandomAccessCollection {
       throw KclError.runtime("result is nil")
     }
     return try first.toMap()
+  }
+}
+
+// MARK: - Document pairing
+
+/// Pairs the YAML documents of a run with the values of its JSON stream.
+///
+/// A plain result, or a stream whose documents are all mappings, has one JSON
+/// value per document. A `manifests.yaml_stream` of other values does not:
+/// the runtime puts only mappings in its JSON stream, one for every mapping
+/// document and one for every mapping inside a list document (nested lists
+/// included), and nothing for scalars and `None`. No YAML parser is bundled,
+/// so the documents are matched against that layout by reading their lines.
+private enum DocumentLayout {
+  /// The shape of a YAML document or sequence item emitted by the runtime.
+  enum Shape {
+    case mapping, list, scalar
+  }
+
+  typealias Line = [Unicode.Scalar]
+
+  /// The index of each document's value in the JSON stream `values`, or `nil`
+  /// when it has none. Documents are paired by position when the counts agree
+  /// and every value has its document's shape. Otherwise mappings take their
+  /// own value, while lists and scalars have none; if the layout does not add
+  /// up, no document gets a value, rather than another document's.
+  static func jsonIndexes(_ documents: [String], _ values: [Any]) -> [Int?] {
+    let shapes = documents.map { shape(of: nonBlankLines($0).first ?? []) }
+    if documents.count == values.count
+      && zip(shapes, values).allSatisfy({ fits($0, $1) })
+    {
+      return Array(documents.indices)
+    }
+    var next = 0
+    var indexes: [Int?] = []
+    for (document, shape) in zip(documents, shapes) {
+      switch shape {
+      case .mapping:
+        indexes.append(next)
+        next += 1
+      case .list:
+        indexes.append(nil)
+        next += streamMappings(inList: document)
+      case .scalar:
+        indexes.append(nil)
+      }
+    }
+    let matches =
+      next == values.count
+      && indexes.allSatisfy { index in index.map { isMap(values[$0]) } ?? true }
+    return matches ? indexes : documents.map { _ in nil }
+  }
+
+  /// The shape of the node that starts the runtime-emitted YAML `line`. `{}`,
+  /// a `key:` line whose key is plain or quoted, or a `? ` complex key (the
+  /// runtime writes a key that holds a line break, or is over 1024 characters
+  /// long, that way) is a mapping, and `- `, a bare `-` or `[` starts a list.
+  /// Anything else is a scalar: block strings start with `|` or `>`, and a
+  /// scalar never starts with `? ` or holds an unquoted `: ` or a trailing
+  /// `:`, because the runtime quotes such strings (`'? x'`, `'a: b'`,
+  /// `'key:'`).
+  static func shape(of line: Line) -> Shape {
+    guard let first = line.first else {
+      return .scalar
+    }
+    let second = line.dropFirst().first
+    if first == "{" || (first == "?" && (second == nil || second == " ")) {
+      return .mapping
+    }
+    if (first == "-" && (second == nil || second == " ")) || first == "[" {
+      return .list
+    }
+    if first == "|" || first == ">" {
+      return .scalar
+    }
+    if first == "'" || first == "\"" {
+      return startsWithQuotedKey(line) ? .mapping : .scalar
+    }
+    return hasPlainKey(line) ? .mapping : .scalar
+  }
+
+  /// Whether the JSON `value` can be the value of a document of `shape`.
+  static func fits(_ shape: Shape, _ value: Any) -> Bool {
+    switch shape {
+    case .mapping:
+      return isMap(value)
+    case .list:
+      return value is [Any]
+    case .scalar:
+      return !isMap(value) && !(value is [Any])
+    }
+  }
+
+  static func isMap(_ value: Any) -> Bool {
+    value is [String: Any]
+  }
+
+  /// Whether `line` starts with a quoted mapping key, `'key':` or `"key":`,
+  /// whose `:` is followed by a blank or the end of the line.
+  static func startsWithQuotedKey(_ line: Line) -> Bool {
+    guard let quote = line.first, quote == "'" || quote == "\"" else {
+      return false
+    }
+    var i = 1
+    while true {
+      guard i < line.count else {
+        return false
+      }
+      if quote == "'" && line[i] == "'" {
+        // `''` is an escaped quote inside a single-quoted key.
+        guard i + 1 < line.count, line[i + 1] == "'" else {
+          break
+        }
+        i += 2
+      } else if quote == "\"" && line[i] == "\\" {
+        i += 2
+      } else if quote == "\"" && line[i] == "\"" {
+        break
+      } else {
+        i += 1
+      }
+    }
+    i += 1
+    while i < line.count && isBlank(line[i]) {
+      i += 1
+    }
+    return i < line.count && line[i] == ":" && (i + 1 == line.count || isBlank(line[i + 1]))
+  }
+
+  /// Whether `line` holds the `:` that ends an unquoted mapping key: one
+  /// followed by a blank or the end of the line.
+  static func hasPlainKey(_ line: Line) -> Bool {
+    line.indices.contains { i in
+      line[i] == ":" && (i + 1 == line.count || isBlank(line[i + 1]))
+    }
+  }
+
+  /// How many values the runtime puts in the JSON stream for the list
+  /// `document` of a `manifests.yaml_stream`: one for every item that is a
+  /// mapping, looking into nested lists but not into the mappings themselves.
+  static func streamMappings(inList document: String) -> Int {
+    let lines = nonBlankLines(document)
+    var count = 0
+
+    // Walks the block sequence whose first item is at column `indent` of
+    // lines[start], and returns the index of the first line after it.
+    func walk(_ start: Int, _ indent: Int) -> Int {
+      var i = start
+      while true {
+        let rest = lines[i].dropFirst(indent + 1)
+        let content = Line(rest.drop(while: isBlank))
+        let second = content.dropFirst().first
+        if content.isEmpty {
+          // A bare `-`: the item's node starts on the next, deeper line.
+          i += 1
+          if i < lines.count && indentation(of: lines[i]) > indent {
+            let itemIndent = indentation(of: lines[i])
+            if isItem(lines[i], at: itemIndent) {
+              i = walk(i, itemIndent)
+            } else if shape(of: Line(lines[i].dropFirst(itemIndent))) == .mapping {
+              count += 1
+            }
+          }
+        } else if content.first == "-" && (second == nil || second == " ") {
+          // `- - ...`: a nested sequence whose first item is on this line.
+          i = walk(i, indent + 1 + rest.count - content.count)
+        } else {
+          if shape(of: content) == .mapping {
+            count += 1
+          }
+          i += 1
+        }
+        // The rest of the item (more keys, nested values, block text) is
+        // indented deeper than its `-`.
+        while i < lines.count && indentation(of: lines[i]) > indent {
+          i += 1
+        }
+        if i >= lines.count || !isItem(lines[i], at: indent) {
+          return i
+        }
+      }
+    }
+
+    if let first = lines.first, isItem(first, at: 0) {
+      _ = walk(0, 0)
+    }
+    return count
+  }
+
+  /// Whether `line` holds a block sequence item (`- ...` or a bare `-`) at
+  /// column `indent`.
+  static func isItem(_ line: Line, at indent: Int) -> Bool {
+    indentation(of: line) == indent && line.count > indent && line[indent] == "-"
+      && (line.count == indent + 1 || line[indent + 1] == " ")
+  }
+
+  static func indentation(of line: Line) -> Int {
+    line.prefix(while: isBlank).count
+  }
+
+  static func isBlank(_ scalar: Unicode.Scalar) -> Bool {
+    scalar == " " || scalar == "\t"
+  }
+
+  /// The non-blank lines of `document`, without a trailing `\r`.
+  static func nonBlankLines(_ document: String) -> [Line] {
+    document.unicodeScalars.split(separator: "\n").compactMap { rawLine in
+      var line = Line(rawLine)
+      if line.last == "\r" {
+        line.removeLast()
+      }
+      return line.allSatisfy(isBlank) ? nil : line
+    }
   }
 }
 
@@ -734,6 +952,11 @@ private enum YamlEmitter {
     #endif
   }
 }
+
+private let noJsonHint =
+  "the runtime emitted no JSON for this document: the run was YAML only (format \"yaml\"),"
+  + " or it is a list, scalar or None document of a manifests.yaml_stream;"
+  + " drop the format option or read yamlString() instead"
 
 private func typeName(of value: Any) -> String {
   if value is [String: Any] {
