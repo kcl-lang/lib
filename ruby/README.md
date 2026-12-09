@@ -94,8 +94,11 @@ snake_case:
 
 #### Results
 
-`KclLib::KclResultList` is an `Array` of `KclLib::KclResult`, one per emitted document. Each
-result offers both a lenient and a strict accessor:
+`KclLib::KclResultList` is an `Array` of `KclLib::KclResult`, one per emitted document. A
+document's value comes from the runtime's JSON output. For a multi-document
+`manifests.yaml_stream`, that output only holds the mappings, so a list, scalar or `None` document
+of such a stream has a `nil` value. Its `yaml_document` still has its YAML. Each result offers
+both a lenient and a strict accessor:
 
 ```ruby
 result = KclLib::Kcl.run_files("./test_data/schema.k").first
