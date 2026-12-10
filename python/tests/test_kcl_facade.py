@@ -72,6 +72,7 @@ from kcl_lib.api.spec_pb2 import (
 from kcl_lib.kcl import (
     ExecProgramOptions,
     _apply_settings,
+    _json_indexes,
     _to_args,
     _yaml_lines,
 )
@@ -279,6 +280,149 @@ def test_run_mixed_stream_does_not_misalign_documents(tmp_path):
     assert [r.yaml_string() for r in results] == ["- 1\n- 2", "a: 1"]
     assert "a" not in results[0]
     assert results[1].to_dict() == {"a": 1}
+
+
+def _run_stream(tmp_path, documents: str) -> KCLResultList:
+    """Run ``manifests.yaml_stream(<documents>)`` and return its results."""
+    path = tmp_path / "main.k"
+    path.write_text(
+        f"import manifests\n\nmanifests.yaml_stream({documents})\n", encoding="utf-8"
+    )
+    results, err = run(str(path))
+    assert err is None
+    return results
+
+
+def _own_json_values(results: KCLResultList) -> list:
+    """The value of each result's own JSON line, or ``None`` without one."""
+    return [json.loads(r.raw.json_result) if r.raw.json_result else None for r in results]
+
+
+def test_run_stream_documents_after_none_keep_their_own_values(tmp_path):
+    """A ``None`` document has no line in the JSON stream, so the documents
+    after it must not move up a line, even when the counts happen to agree
+    (the two Pods of the list document make up for the ``None``)."""
+    results = _run_stream(
+        tmp_path,
+        '[{kind = "Deployment", replicas = 2}, None, '
+        '{kind = "ConfigMap", data = {a = "b"}}, '
+        '[{kind = "Pod", name = "a"}, {kind = "Pod", name = "b"}]]',
+    )
+    assert [r.yaml_string() for r in results] == [
+        "kind: Deployment\nreplicas: 2",
+        "null",
+        "kind: ConfigMap\ndata:\n  a: b",
+        "- kind: Pod\n  name: a\n- kind: Pod\n  name: b",
+    ]
+    assert _own_json_values(results) == [
+        {"kind": "Deployment", "replicas": 2},
+        None,
+        {"kind": "ConfigMap", "data": {"a": "b"}},
+        None,
+    ]
+    assert results[1].to_dict() == {}
+    assert results[2].to_dict() == {"kind": "ConfigMap", "data": {"a": "b"}}
+    assert results[2].get("data.a") == "b"
+
+
+@pytest.mark.parametrize(
+    "documents, expected",
+    [
+        # The counts agree, but the mapping belongs to the list document.
+        ('[[{"a": 1}], {"b": 2}]', [None, {"b": 2}]),
+        ('[[{"a": 1}, {"b": 2}], None]', [None, None]),
+        # Mappings in nested lists are in the JSON stream too...
+        ('[[[{"a": 1}], {"b": 2}, 3], {"c": 3}]', [None, {"c": 3}]),
+        # ...but mappings nested in mappings are not.
+        ('[[{"a": {"b": 1}}, {"c": [{"d": 1}]}], {"e": 1}]', [None, {"e": 1}]),
+        # A lone list document of one mapping.
+        ('[[{"a": 1}]]', [None]),
+    ],
+)
+def test_run_stream_list_documents_do_not_take_the_mappings_inside_them(
+    tmp_path, documents, expected
+):
+    """The runtime puts every mapping inside a list document of a stream in
+    the JSON stream, but none of those lines is the list document's own."""
+    assert _own_json_values(_run_stream(tmp_path, documents)) == expected
+
+
+def test_run_stream_mixing_mappings_scalars_and_none(tmp_path):
+    """Quoted scalars that look like keys or items, ``{}`` and mappings
+    whose keys the runtime writes as ``? `` complex keys."""
+    results = _run_stream(
+        tmp_path,
+        '[{"a": 1}, "x: y", 1, "- z", None, {}, {"line\\nbreak": 1}, {"b": 2}]',
+    )
+    assert [r.yaml_string() for r in results] == [
+        "a: 1",
+        "'x: y'",
+        "1",
+        "'- z'",
+        "null",
+        "{}",
+        "? |-\n  line\n  break\n: 1",
+        "b: 2",
+    ]
+    assert _own_json_values(results) == [
+        {"a": 1},
+        None,
+        None,
+        None,
+        None,
+        {},
+        {"line\nbreak": 1},
+        {"b": 2},
+    ]
+
+
+def test_run_stream_mapping_documents_read_their_own_json_line(tmp_path):
+    """With a ``None`` document in the stream the counts differ, and the
+    mapping documents still read their values from their own JSON lines:
+    a block string and the float ``1e20`` come back as the runtime emitted
+    them, also without PyYAML."""
+    results = _run_stream(
+        tmp_path,
+        '[{kind = "ConfigMap", data = {script = "echo a\\necho b\\n", big = 1e20}}, '
+        "None]",
+    )
+    assert results[0].to_dict() == {
+        "kind": "ConfigMap",
+        "data": {"script": "echo a\necho b\n", "big": 1e20},
+    }
+    assert json.loads(results[0].json_string()) == results[0].to_dict()
+    assert results[1].to_dict() == {}
+
+
+@pytest.mark.parametrize(
+    "yaml_docs, json_docs, expected",
+    [
+        # Counts and shapes agree: paired by position.
+        (["a: 1", "- 1\n- 2", "x"], ['{"a": 1}', "[1, 2]", '"x"'], [0, 1, 2]),
+        # A quoted key, a ``? `` complex key and ``{}`` start mappings.
+        (
+            ["'a b': 1", "? |-\n  k\n  v\n: 1", "{}", "null"],
+            ['{"a b": 1}', '{"k\\nv": 1}', "{}"],
+            [0, 1, 2, None],
+        ),
+        # Quoted and block scalars do not.
+        (["'x: y'", "|-\n  a: b", "a: 1"], ['{"a": 1}'], [None, None, 0]),
+        # A bare ``-`` item and a nested sequence in a list document.
+        (
+            ["-\n  a: 1\n- - b: 2\n  - 3", "c: 3"],
+            ['{"a": 1}', '{"b": 2}', '{"c": 3}'],
+            [None, 2],
+        ),
+        # A layout that does not add up gives no document a line...
+        (["- a: 1", "b: 2"], ['{"b": 2}'], [None, None]),
+        # ...and so does a mapping document whose line is not a mapping.
+        (["a: 1", "null"], ["[1]"], [None, None]),
+    ],
+)
+def test_json_indexes(yaml_docs, json_docs, expected):
+    """:func:`kcl_lib.kcl._json_indexes` on its own, including the layouts
+    that give no document a line rather than another document's."""
+    assert _json_indexes(yaml_docs, json_docs) == expected
 
 
 def test_list_dep_files():

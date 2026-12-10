@@ -1208,6 +1208,165 @@ def _coerce(value: Any, target: Any) -> Any:
 
 
 # ---------------------------------------------------------------------------
+# Pairing the YAML documents of a run with its JSON stream
+# ---------------------------------------------------------------------------
+
+# The shape of a YAML document, a YAML sequence item or a JSON value.
+_MAPPING = "mapping"
+_LIST = "list"
+_SCALAR = "scalar"
+
+# A quoted mapping key at the start of a line, ``'key':`` or ``"key":``,
+# whose ``:`` is followed by a blank or the end of the line.
+_YAML_QUOTED_KEY = re.compile(
+    r"""(?:'(?:[^']|'')*'|"(?:[^"\\]|\\.)*")[ \t]*:(?:[ \t]|$)"""
+)
+# The ``:`` that ends an unquoted mapping key: followed by a blank or the
+# end of the line.
+_YAML_PLAIN_KEY = re.compile(r":(?:[ \t]|$)")
+# The first non-blank line of a document.
+_YAML_FIRST_LINE = re.compile(r"^[ \t]*\S.*$", re.MULTILINE)
+
+
+def _yaml_shape(line: str) -> str:
+    """Return the shape of the node that starts the runtime-emitted YAML ``line``.
+
+    ``{}``, a ``key:`` line whose key is plain or quoted, or a ``? ``
+    complex key (the runtime writes a key that holds a line break, or is
+    over 1024 characters long, that way) is a mapping, and ``- ``, a bare
+    ``-`` or ``[`` starts a list. Anything else is a scalar: the first line
+    of a block string is just its ``|`` or ``>`` header, and a scalar never
+    starts with ``? `` or holds an unquoted ``: `` or a trailing ``:``,
+    because the runtime quotes such strings (``'? x'``, ``'a: b'``,
+    ``'key:'``).
+    """
+    if line.startswith(("{", "? ")) or line == "?":
+        return _MAPPING
+    if line == "-" or line.startswith(("- ", "[")):
+        return _LIST
+    if line.startswith(("'", '"')):
+        return _MAPPING if _YAML_QUOTED_KEY.match(line) else _SCALAR
+    return _MAPPING if _YAML_PLAIN_KEY.search(line) else _SCALAR
+
+
+def _json_shape(line: str) -> str:
+    """Return the shape of the compact JSON value on ``line``."""
+    head = line.lstrip()[:1]
+    if head == "{":
+        return _MAPPING
+    if head == "[":
+        return _LIST
+    return _SCALAR
+
+
+def _first_line(document: str) -> str:
+    """Return the first non-blank line of ``document``, without a trailing
+    ``\\r``, without reading the lines after it."""
+    match = _YAML_FIRST_LINE.search(document)
+    return match.group(0).rstrip("\r") if match else ""
+
+
+def _non_blank_lines(document: str) -> List[str]:
+    """Return the non-blank lines of ``document``, without a trailing ``\\r``."""
+    return [line.rstrip("\r") for line in document.split("\n") if line.strip()]
+
+
+def _indent_of(line: str) -> int:
+    """Return the width of the blanks that start ``line``."""
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def _is_item_at(line: str, indent: int) -> bool:
+    """Whether ``line`` holds a block sequence item (``- ...`` or a bare
+    ``-``) at column ``indent``."""
+    return (
+        _indent_of(line) == indent
+        and line[indent : indent + 1] == "-"
+        and line[indent + 1 : indent + 2] in ("", " ")
+    )
+
+
+def _stream_mappings_in_list(document: str) -> int:
+    """Count the JSON stream values of the list ``document`` of a stream.
+
+    The runtime puts one value in the JSON stream for every item of a
+    ``manifests.yaml_stream`` list document that is a mapping, looking into
+    nested lists but not into the mappings themselves.
+    """
+    lines = _non_blank_lines(document)
+    count = 0
+
+    def walk(i: int, indent: int) -> int:
+        # Walk the block sequence whose first item is at column ``indent`` of
+        # ``lines[i]`` and return the index of the first line after it.
+        nonlocal count
+        while True:
+            rest = lines[i][indent + 1 :]
+            content = rest.lstrip(" \t")
+            if not content:
+                # A bare ``-``: the item's node starts on the next, deeper line.
+                i += 1
+                if i < len(lines) and _indent_of(lines[i]) > indent:
+                    item_indent = _indent_of(lines[i])
+                    if _is_item_at(lines[i], item_indent):
+                        i = walk(i, item_indent)
+                    elif _yaml_shape(lines[i][item_indent:]) == _MAPPING:
+                        count += 1
+            elif content == "-" or content.startswith("- "):
+                # ``- - ...``: a nested sequence whose first item is on this line.
+                i = walk(i, indent + 1 + len(rest) - len(content))
+            else:
+                if _yaml_shape(content) == _MAPPING:
+                    count += 1
+                i += 1
+            # The rest of the item (more keys, nested values, block text) is
+            # indented deeper than its ``-``.
+            while i < len(lines) and _indent_of(lines[i]) > indent:
+                i += 1
+            if i >= len(lines) or not _is_item_at(lines[i], indent):
+                return i
+
+    if lines and _is_item_at(lines[0], 0):
+        walk(0, 0)
+    return count
+
+
+def _json_indexes(yaml_docs: List[str], json_docs: List[str]) -> List[Optional[int]]:
+    """Map each YAML document to the index of its JSON line, or ``None``.
+
+    A plain result, or a stream whose documents are all mappings, has one
+    JSON line per document. A ``manifests.yaml_stream`` of other values does
+    not: the runtime puts only mappings in its JSON stream, one for every
+    mapping document and one for every mapping inside a list document
+    (nested lists included), and nothing for scalars and ``None``. So the
+    documents are paired by position only when the counts agree and every
+    line has its document's shape. Otherwise they are matched against that
+    layout: mappings take their own line, while lists and scalars have none.
+    If the layout does not add up, no document gets a line, rather than
+    another document's.
+    """
+    shapes = [_yaml_shape(_first_line(doc)) for doc in yaml_docs]
+    json_shapes = [_json_shape(line) for line in json_docs]
+    if shapes == json_shapes:
+        return list(range(len(yaml_docs)))
+    indexes: List[Optional[int]] = []
+    next_line = 0
+    for doc, shape in zip(yaml_docs, shapes):
+        if shape == _MAPPING:
+            indexes.append(next_line)
+            next_line += 1
+        else:
+            indexes.append(None)
+            if shape == _LIST:
+                next_line += _stream_mappings_in_list(doc)
+    if next_line == len(json_docs) and all(
+        index is None or json_shapes[index] == _MAPPING for index in indexes
+    ):
+        return indexes
+    return [None] * len(yaml_docs)
+
+
+# ---------------------------------------------------------------------------
 # Top-level entry points
 # ---------------------------------------------------------------------------
 
@@ -1260,10 +1419,9 @@ def _wrap_response(
     A multi-document run (``manifests.yaml_stream``) emits its YAML
     documents separated by ``---`` and a JSON stream holding one compact
     value per line. Each :class:`KCLResult` gets its own YAML document and,
-    when it can be matched, its own JSON line. The JSON stream only carries
-    the mapping documents — lists and scalars in a stream are left out — so
-    the two are paired by position only when their lengths agree; otherwise
-    every document is decoded from its YAML.
+    when it has one, its own JSON line (see :func:`_json_indexes`). The JSON
+    stream only carries mappings, so the list, scalar and ``None`` documents
+    of a stream have no line and are decoded from their YAML.
 
     With ``shorten_type_paths``, each document's ``_type`` values are
     shortened to the bare schema name. The raw results
@@ -1276,10 +1434,12 @@ def _wrap_response(
     if not yaml_docs:
         # JSON-only run (``with_output_format("json")``).
         pairs = [("", doc) for doc in json_docs]
-    elif len(json_docs) == len(yaml_docs):
-        pairs = list(zip(yaml_docs, json_docs))
     else:
-        pairs = [(doc, "") for doc in yaml_docs]
+        indexes = _json_indexes(yaml_docs, json_docs)
+        pairs = [
+            (doc, "" if index is None else json_docs[index])
+            for doc, index in zip(yaml_docs, indexes)
+        ]
     if shorten_type_paths:
         pairs = [_shorten_document_type_paths(y, j) for y, j in pairs]
     results = [
