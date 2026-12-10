@@ -66,6 +66,8 @@ Run options:
 | `with_debug(level)` | debug level (`-d`) |
 | `with_plugin_agent(addr)` | plugin agent address (see `kcl_lib.plugin`) |
 
+A run that emits several documents (`manifests.yaml_stream`) returns one `KCLResult` per YAML document. The runtime's JSON output for such a stream only holds its mappings, so a mapping document reads its value from its own JSON line. A list, scalar or `None` document has no JSON line and is decoded from its YAML, with PyYAML when it is installed and otherwise with a small built-in reader that only handles simple documents.
+
 `validate(data_file, schema_file)` and `validate_code(data, code)` check JSON or YAML data against a KCL schema and return `True` or `False`. An optional `ValidateOptions` (kcl-go's `ValidateOptions`) picks the schema and the rest:
 
 ```python
