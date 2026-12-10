@@ -91,9 +91,33 @@ High-level facade (`kcl_facade.hpp`) mirroring kcl-go's `pkg/kcl`: `Kcl::run` /
 `Kcl::run_files` take code/files plus an `Options` bag, throw `kcl_lib::KclError`
 on failures, and return a `KclResult` with raw `yaml_result`/`json_result` access
 plus dotted-path `get("a.b.c")` navigation. Options include overrides, selectors,
-external packages, settings files, `-D` args and the `_type` rewriting hook
-(`include_schema_type_path` shortens `_type` to the schema name unless
-`full_type_path` is set).
+external packages, settings files, `-D` args, `fast_eval` and the `_type`
+rewriting hook (`include_schema_type_path` shortens `_type` to the schema name
+unless `full_type_path` is set), plus:
+
+- `logger`, a `std::function<void(const std::string&)>` that receives the output
+  of KCL `print()` calls, like kcl-go's `WithLogger`. It also receives the log of
+  a failed run, before `KclError` is thrown. `KclResult::log_message()` holds the
+  same text.
+- `sourcemap_output`, which asks the runtime for a
+  [Source Map v3](https://tc39.es/source-map/) document that links the lines of
+  the YAML output back to the KCL source, like kcl-go's `WithSourcemapOutput`.
+  Read it from `KclResult::sourcemap()`, which is empty when no map was
+  requested. The runtime records the path as the map's `file` entry and does not
+  write the file. A run with `format = "json"` returns no map. The map's line
+  numbers refer to the YAML the runtime emitted, so they can be off for a
+  `yaml_result()` that the `_type` hook rendered again.
+
+`Kcl::validate(code, data, format)` checks data against in-memory schema code.
+The overload that takes a `ValidateOptions` and
+`Kcl::validate_file(data_file, schema_file, options)` mirror kcl-go's
+`validate.ValidateCode` and `validate.Validate`. `schema` picks the schema (the
+first one in the code by default), `attribute_name` names the attribute the data
+is assigned to, `format` is `"json"` or `"yaml"` (the default, which also reads
+JSON), and `external_pkgs` resolves the packages the schema code imports.
+`validate_file` hands both files to the runtime by path, so the schema file's
+relative imports and the other files of its `kcl.mod` package resolve. Invalid
+data and a file that cannot be read throw `KclError`.
 
 `KclResult::get` returns a `kcl_lib::JsonValue`, which is
 `nlohmann::ordered_json` when the header is available and a bundled parser
@@ -131,11 +155,36 @@ int main()
             .include_schema_type_path = true,
         });
 
+    // print() output, also from a failed run.
+    kcl_lib::Kcl::run("print(\"hello\")\n",
+        kcl_lib::Options {
+            .logger = [](const std::string& text) { std::cout << text; },
+        });
+
+    // Source map of the YAML output.
+    auto mapped = kcl_lib::Kcl::run_files({ "../test_data/schema.k" },
+        kcl_lib::Options {
+            .sourcemap_output = "schema.k.map",
+        });
+    std::cout << mapped.sourcemap() << std::endl; // {"version":3,"file":"schema.k.map",...}
+
     // Validation.
     bool ok = kcl_lib::Kcl::validate(
         "schema Person:\n    name: str\n    age: int\n",
         "{\"name\": \"Alice\", \"age\": 10}",
         "json");
+
+    // Validation with kcl-go's ValidateOptions: pick the second schema.
+    bool pet_ok = kcl_lib::Kcl::validate(
+        "schema Person:\n    name: str\n\nschema Pet:\n    kind: str\n",
+        "{\"kind\": \"cat\"}",
+        kcl_lib::ValidateOptions {
+            .schema = "Pet",
+        });
+
+    // A data file against a schema file.
+    bool file_ok = kcl_lib::Kcl::validate_file(
+        "../test_data/validate/service.yaml", "../test_data/validate/service.k");
     return 0;
 }
 ```

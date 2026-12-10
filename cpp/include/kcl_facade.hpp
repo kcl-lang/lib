@@ -16,11 +16,16 @@
 //     aligned with the Python/.NET/Java facades in this repo and with
 //     kcl-go's `Option` factories (WithCode/WithOverrides/WithSettings/...).
 //   * `kcl_lib::KclResult` with raw `yaml_result`/`json_result`/`log_message`/
-//     `err_message` accessors plus `get("a.b.c")` dotted-path navigation over
-//     the parsed JSON document.
+//     `err_message`/`sourcemap` accessors plus `get("a.b.c")` dotted-path
+//     navigation over the parsed JSON document.
 //   * kcl-go's `_type` rewriting hook: when `include_schema_type_path` is on
 //     and `full_type_path` is off (the default), `_type` values are shortened
 //     to their last path segment (e.g. `__main__.AppConfig` -> `AppConfig`).
+//   * `Options::logger`, which receives the output of KCL `print()` calls,
+//     also from a failed run (kcl-go `WithLogger`).
+//   * `kcl_lib::Kcl::validate(code, data, ValidateOptions)` and
+//     `kcl_lib::Kcl::validate_file(data_file, schema_file, ValidateOptions)`,
+//     mirroring kcl-go's `validate.ValidateCode` / `validate.Validate`.
 //
 // JSON backing store
 // ------------------
@@ -45,6 +50,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -1038,12 +1044,55 @@ struct Options {
     std::optional<bool> print_override_ast;
     /// Ask the runtime not to populate `yaml_result`.
     std::optional<bool> disable_yaml_result;
+    /// `-K --fast_eval`: evaluate with the runtime's fast evaluator.
+    std::optional<bool> fast_eval;
     /// Diagnostic output format: "pretty" (default), "short", "arcanist" or
     /// "sarif" (kcl-go `WithErrorFormat`, `--error_format`).
     std::string error_format;
     /// Output format selector: "yaml" or "json". Empty (the default) lets
     /// the runtime emit both representations (kcl-go `WithOutputFormat`).
     std::string format;
+    /// Request a Source Map v3 document linking the lines of the YAML output
+    /// back to the KCL source (kcl-go `WithSourcemapOutput`). Read it from
+    /// `KclResult::sourcemap()`. The runtime records this path as the map's
+    /// `file` entry and does not write the file; a run with
+    /// `format = "json"` returns no map. Empty (the default) requests none.
+    /// The map's lines are those of the YAML the runtime emitted, which the
+    /// `_type` hook renders again when it shortens type paths.
+    std::string sourcemap_output;
+    /// Receives the run's log, i.e. the output of KCL `print()` calls
+    /// (kcl-go `WithLogger`). It is called once with the whole log, before
+    /// `KclError` is thrown for a failed run, so the output written before a
+    /// failing `assert` or `check` is kept. It is not called when there is
+    /// no log output, and an exception it throws reaches the caller as is.
+    std::function<void(const std::string&)> logger;
+};
+
+/// Options for `Kcl::validate` / `Kcl::validate_file`, mirroring kcl-go's
+/// `validate.ValidateOptions`. All fields have defaults, so callers can use
+/// designated initializers for just the ones they need:
+///
+/// ```cpp
+/// kcl_lib::Kcl::validate(code, data, kcl_lib::ValidateOptions {
+///     .schema = "Pet",
+///     .format = "json",
+/// });
+/// ```
+struct ValidateOptions {
+    /// Name of the schema to validate against. Empty (the default) selects
+    /// the first schema in the code.
+    std::string schema;
+    /// Name of the attribute the data is assigned to in the program the
+    /// runtime generates for the validation. A name the code already
+    /// defines makes the validation fail. Empty uses the runtime's default.
+    std::string attribute_name;
+    /// Format of the data: "json" or "yaml". Empty (the default) sends
+    /// "yaml", the default of `Kcl::validate`'s `format` argument, which
+    /// reads JSON data as well.
+    std::string format;
+    /// External packages the schema code imports, as name/path pairs
+    /// (kcl-go `ExternalPackages`, the `-E name=path` flag).
+    std::vector<std::pair<std::string, std::string>> external_pkgs;
 };
 
 // ---------------------------------------------------------------------------
@@ -1061,6 +1110,7 @@ public:
         , raw_json_(std::string(raw.json_result))
         , raw_log_(std::string(raw.log_message))
         , raw_err_(std::string(raw.err_message))
+        , raw_sourcemap_(std::string(raw.sourcemap))
     {
         if (!shorten_type_paths || raw_json_.empty()) {
             return;
@@ -1104,6 +1154,10 @@ public:
     /// Runtime error message; the facade throws `KclError` before callers see
     /// a non-empty value here, kept for parity with kcl-go's KCLResult.
     const std::string& err_message() const { return raw_err_; }
+    /// Source Map v3 JSON document the runtime returned for the YAML output
+    /// (kcl-go `GetSourcemap`); empty unless `Options::sourcemap_output` was
+    /// set.
+    const std::string& sourcemap() const { return raw_sourcemap_; }
 
     /// Number of JSON documents the run produced.
     size_t document_count() const
@@ -1238,6 +1292,7 @@ private:
     std::string raw_json_;
     std::string raw_log_;
     std::string raw_err_;
+    std::string raw_sourcemap_;
     std::string yaml_;
     std::string json_;
     mutable std::vector<JsonValue> docs_;
@@ -1291,6 +1346,61 @@ public:
         args.code = code;
         args.data = data;
         args.format = format;
+        return run_validation(args);
+    }
+
+    /// Validate `data` (JSON/YAML string) against the schema `code`, with
+    /// `options` picking the schema, the attribute name, the data format and
+    /// the external packages the code imports (kcl-go
+    /// `validate.ValidateCode`). Throws `KclError` on validation errors,
+    /// returns the success flag.
+    static bool validate(const std::string& code, const std::string& data, const ValidateOptions& options)
+    {
+        ValidateCodeArgs args;
+        args.code = code;
+        args.data = data;
+        apply_validate_options(args, options);
+        return run_validation(args);
+    }
+
+    /// Validate the data file `data_file` (JSON/YAML) against the schema file
+    /// `schema_file` (kcl-go `validate.Validate`). The runtime reads both
+    /// files, and it compiles the schema file by its path, so the file's
+    /// relative imports (`import .helper`) and the other files of its
+    /// `kcl.mod` package resolve. Throws `KclError` on validation errors and
+    /// when either file cannot be read, returns the success flag.
+    static bool validate_file(const std::string& data_file, const std::string& schema_file, const ValidateOptions& options = {})
+    {
+        ValidateCodeArgs args;
+        args.datafile = data_file;
+        args.file = schema_file;
+        apply_validate_options(args, options);
+        return run_validation(args);
+    }
+
+private:
+    static ExternalPkg make_external_pkg(const std::pair<std::string, std::string>& pkg)
+    {
+        ExternalPkg external_pkg;
+        external_pkg.pkg_name = pkg.first;
+        external_pkg.pkg_path = pkg.second;
+        return external_pkg;
+    }
+
+    static void apply_validate_options(ValidateCodeArgs& args, const ValidateOptions& options)
+    {
+        args.schema = options.schema;
+        args.attribute_name = options.attribute_name;
+        // The runtime reads an empty format as JSON; "yaml" also reads JSON
+        // data, and it is what `validate`'s `format` argument defaults to.
+        args.format = options.format.empty() ? std::string("yaml") : options.format;
+        for (const auto& pkg : options.external_pkgs) {
+            args.external_pkgs.push_back(make_external_pkg(pkg));
+        }
+    }
+
+    static bool run_validation(const ValidateCodeArgs& args)
+    {
         ValidateCodeResult result;
         try {
             result = validate_code(args);
@@ -1305,7 +1415,6 @@ public:
         return result.success;
     }
 
-private:
     static std::string join_path(const std::string& dir, const std::string& path)
     {
         if (dir.empty() || dir == ".") {
@@ -1448,6 +1557,12 @@ private:
         if (options.disable_yaml_result.has_value()) {
             args.disable_yaml_result = *options.disable_yaml_result;
         }
+        if (options.fast_eval.has_value()) {
+            args.fast_eval = *options.fast_eval;
+        }
+        if (!options.sourcemap_output.empty()) {
+            args.sourcemap_output = options.sourcemap_output;
+        }
         for (const auto& kv : options.args) {
             Argument argument;
             argument.name = kv.first;
@@ -1461,10 +1576,7 @@ private:
             args.path_selector.push_back(selector);
         }
         for (const auto& pkg : options.external_pkgs) {
-            ExternalPkg external_pkg;
-            external_pkg.pkg_name = pkg.first;
-            external_pkg.pkg_path = pkg.second;
-            args.external_pkgs.push_back(std::move(external_pkg));
+            args.external_pkgs.push_back(make_external_pkg(pkg));
         }
         for (const auto& source : options.code) {
             args.k_code_list.push_back(source);
@@ -1505,6 +1617,11 @@ private:
             // .NET/Java facades wrapping every failure in their
             // KclException).
             throw KclError(err.what());
+        }
+        // kcl-go's ExecResultToKCLResult hands the log to the logger before
+        // it returns the error, so a failed run keeps its print() output.
+        if (options.logger && !raw.log_message.empty()) {
+            options.logger(std::string(raw.log_message));
         }
         if (!raw.err_message.empty()) {
             throw KclError(std::string(raw.err_message));
