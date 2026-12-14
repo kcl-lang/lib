@@ -16,7 +16,7 @@ kcl-evaluator = { git = "https://github.com/kcl-lang/kcl", version = "0.13.3", t
 kcl-loader = { git = "https://github.com/kcl-lang/kcl", version = "0.13.3", tag = "v0.13.3" }
 kcl-parser = { git = "https://github.com/kcl-lang/kcl", version = "0.13.3", tag = "v0.13.3" }
 kcl-runtime = { git = "https://github.com/kcl-lang/kcl", version = "0.13.3", tag = "v0.13.3" }
-kcl-primitives = { git = "https://github.com/kcl-lang/kcl", version = "0.13.3", tag = "v0.13.3" }
+kcl-primitives = { git = "https://github.com/kcl-lang/kcl", version = "0.13.3", tag = "v0.13.4" }
 
 [dev-dependencies]
 serde_json = "1"
