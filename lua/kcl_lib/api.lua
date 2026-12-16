@@ -1,5 +1,5 @@
-local dkjson = require("dkjson")
 local api = require("kcl_lib.raw_api")
+local output = require("kcl_lib.output")
 local types = require("kcl_lib.types")
 
 ---@class kcl_lib.API
@@ -97,166 +97,22 @@ local function build_external_pkgs(specs)
   return pkgs
 end
 
--- ---------------------------------------------------------------------------
--- Minimal YAML emitter (used by the type attribute hook)
--- ---------------------------------------------------------------------------
-
----Whether a string can be emitted as a plain YAML scalar.
----@param s string
----@return boolean
-local function is_plain_string(s)
-  if s == "" then
-    return false
+---Turn the `logger` option into a function taking the log text: a function is
+---called, and anything with a `write` method (e.g. `io.stderr`) is written to.
+---@param logger any
+---@return fun(text: string)|nil
+local function log_sink(logger)
+  if logger == nil or type(logger) == "function" then
+    return logger
   end
-  if s:match("^%s") or s:match("%s$") then
-    return false
-  end
-  -- Reserved scalars and numbers would re-parse as non-strings.
-  local lower = s:lower()
-  if lower == "true" or lower == "false" or lower == "null" or lower == "~" then
-    return false
-  end
-  if tonumber(s) ~= nil then
-    return false
-  end
-  return s:match("^[%w_%.%-%/ ]+$") ~= nil
-end
-
----Encode one value as a YAML scalar. JSON double-quoted strings are valid
----YAML double-quoted scalars, so they are reused for anything that is not
----safe to emit plainly.
----@param value any
----@return string
-local function yaml_scalar(value)
-  local t = type(value)
-  if t == "boolean" then
-    return value and "true" or "false"
-  end
-  if t == "number" then
-    if value == math.floor(value) and math.abs(value) < 2 ^ 53 then
-      return string.format("%.0f", value)
-    end
-    return tostring(value)
-  end
-  if t ~= "string" then
-    return "null"
-  end
-  if is_plain_string(value) then
-    return value
-  end
-  return dkjson.encode(value)
-end
-
-local emit_yaml
-
----@param t table
----@return boolean
-local function is_empty_table(t)
-  return next(t) == nil
-end
-
----Emit `value` as indented YAML lines into `out`.
----@param value any
----@param indent integer
----@param out string[]
-emit_yaml = function(value, indent, out)
-  local pad = string.rep("  ", indent)
-  if type(value) ~= "table" then
-    out[#out + 1] = pad .. yaml_scalar(value)
-    return
-  end
-  if is_empty_table(value) then
-    out[#out + 1] = pad .. "{}"
-    return
-  end
-  if #value > 0 then
-    for _, item in ipairs(value) do
-      if type(item) == "table" then
-        if is_empty_table(item) then
-          out[#out + 1] = pad .. "- {}"
-        else
-          local sub = {}
-          emit_yaml(item, indent + 1, sub)
-          local child_pad = string.rep("  ", indent + 1)
-          out[#out + 1] = pad .. "- " .. sub[1]:sub(#child_pad + 1)
-          for i = 2, #sub do
-            out[#out + 1] = sub[i]
-          end
-        end
-      else
-        out[#out + 1] = pad .. "- " .. yaml_scalar(item)
-      end
-    end
-    return
-  end
-  -- Mapping; sort keys like Go's yaml.Marshal does for maps.
-  local keys = {}
-  for k in pairs(value) do
-    keys[#keys + 1] = k
-  end
-  table.sort(keys, function(a, b)
-    return tostring(a) < tostring(b)
+  local ok, write = pcall(function()
+    return logger.write
   end)
-  for _, k in ipairs(keys) do
-    local v = value[k]
-    local key = tostring(k)
-    if not is_plain_string(key) then
-      key = dkjson.encode(key)
-    end
-    if type(v) == "table" and not is_empty_table(v) then
-      out[#out + 1] = pad .. key .. ":"
-      emit_yaml(v, indent + 1, out)
-    elseif type(v) == "table" then
-      out[#out + 1] = pad .. key .. ": {}"
-    else
-      out[#out + 1] = pad .. key .. ": " .. yaml_scalar(v)
-    end
+  if not ok or type(write) ~= "function" then
+    error("run: logger must be a function or have a write method", 3)
   end
-end
-
----Serialize a decoded JSON value to the YAML subset KCL emits.
----@param value any
----@return string
-local function to_yaml(value)
-  local out = {}
-  emit_yaml(value, 0, out)
-  return table.concat(out, "\n") .. "\n"
-end
-
--- ---------------------------------------------------------------------------
--- Type attribute hook (mirrors kcl-go's hook.go)
--- ---------------------------------------------------------------------------
-
----Rewrite full schema type paths in ``_type`` attributes to their last
----segment (``pkg.sub.AppConfig`` -> ``AppConfig``).
----@param node any
-local function rewrite_type_paths(node)
-  if type(node) ~= "table" then
-    return
-  end
-  for key, value in pairs(node) do
-    if key == "_type" and type(value) == "string" then
-      node[key] = value:match("[^%.]+$") or value
-    elseif type(value) == "table" then
-      rewrite_type_paths(value)
-    end
-  end
-end
-
----Apply the ``_type`` attribute rewrite to an ExecProgramResult in place.
----@param result table
-local function apply_type_attribute_hook(result)
-  if result.json_result == nil or result.json_result == "" then
-    return
-  end
-  local obj = dkjson.decode(result.json_result)
-  if type(obj) ~= "table" then
-    return
-  end
-  rewrite_type_paths(obj)
-  result.json_result = dkjson.encode(obj)
-  if result.yaml_result ~= nil and result.yaml_result ~= "" then
-    result.yaml_result = to_yaml(obj)
+  return function(text)
+    logger:write(text)
   end
 end
 
@@ -356,6 +212,11 @@ end
 ---* `error_format`: diagnostic format ("pretty", "short", "arcanist",
 ---  "sarif")
 ---* `format`: output format selector ("json" or "yaml")
+---* `sourcemap_output`: request a source map, read with ``:sourcemap()``; the
+---  runtime records the path as the map's ``file`` entry and writes no file
+---* `logger`: receives the output of the program's ``print()`` calls, also
+---  when the run fails; a function taking the text, or anything with a
+---  ``write`` method such as ``io.stderr``
 ---* `strict`: raise on a non-empty ``err_message`` (default; pass
 ---  ``strict = false`` to get the response back and inspect
 ---  ``:err_message()`` instead)
@@ -366,6 +227,7 @@ end
 function API:run(source, opts)
   opts = opts or {}
   local args = {}
+  local sink = log_sink(opts.logger) -- checked before the run
 
   if opts.settings ~= nil then
     self:_merge_settings(args, as_list(opts.settings) or {}, opts.work_dir)
@@ -459,6 +321,9 @@ function API:run(source, opts)
   if opts.format ~= nil then
     args.format = opts.format
   end
+  if opts.sourcemap_output ~= nil then
+    args.sourcemap_output = opts.sourcemap_output
+  end
 
   local res
   if opts.strict == false then
@@ -479,8 +344,15 @@ function API:run(source, opts)
     res = self.raw:exec_program(args)
   end
 
+  -- As in kcl-go, the log goes out before the error is raised, so a failed
+  -- run keeps its output.
+  if sink ~= nil and res.log_message ~= nil and res.log_message ~= "" then
+    sink(res.log_message)
+  end
+
   if args.include_schema_type_path and not full_type_path then
-    apply_type_attribute_hook(res)
+    res.json_result = output.shorten_json_types(res.json_result)
+    res.yaml_result = output.shorten_yaml_types(res.yaml_result)
   end
 
   -- must_run semantics: a non-empty err_message is an error.

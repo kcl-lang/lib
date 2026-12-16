@@ -85,6 +85,10 @@ print(result:yaml())
 
 -- Read values back with a dotted path
 print(result:get("a")) -- 1
+
+-- Integer segments are zero-based list indexes, as in KCL
+local result = api:run("app = {ports = [80, 443]}")
+print(result:get("app.ports.0")) -- 80
 ```
 
 ### Run Options
@@ -109,13 +113,60 @@ local result = api:run("./config/schema.k", {
   include_schema_type_path = true, -- emit _type attributes (short form)
   full_schema_type_path = true,   -- keep full schema type paths
   strict_range_check = true,
-  error_format = "json",          -- "pretty", "short", "arcanist", "sarif"
+  error_format = "short",         -- "pretty", "short", "arcanist", "sarif"
   external_pkgs = { "pkg=./path" }, -- -E name=path external packages
+  sourcemap_output = "schema.k.map", -- request a source map, see below
+  logger = io.stderr,             -- receives the print() output, see below
 })
 
 -- A failed run raises the runtime error message (kcl-go's MustRun
 -- semantics); pass strict = false to inspect :err_message() instead.
 local ok, result = pcall(api.run, api, "./config/missing.k")
+```
+
+### Documents of a Stream
+
+`documents` splits the output of `manifests.yaml_stream` into its documents.
+`get` and `object` on the result itself read the first one.
+
+```lua
+local result = api:run([[
+import manifests
+
+manifests.yaml_stream([{kind = "Deployment"}, {kind = "Service"}])
+]])
+for _, document in ipairs(result:documents()) do
+  print(document:get("kind")) -- also document:object()
+  print(document:yaml()) -- and document:json()
+end
+```
+
+In a stream of several documents the runtime emits JSON for the mappings only.
+For a list, scalar or `None` document `object` and `get` return nil and `json`
+returns an empty string; `yaml` always has its text.
+
+### Logging
+
+`logger` receives the output of the program's `print()` calls. It is a function
+taking the text, or anything with a `write` method. It is called before a failed
+run raises its error, so the output up to that point is not lost.
+
+```lua
+api:run('print("hello")', { logger = io.stderr })
+api:run('print("hello")', { logger = function(text) io.write("kcl: ", text) end })
+print(api:run('print("hello")'):log_message())
+```
+
+### Source Maps
+
+`sourcemap_output` requests a [Source Map v3](https://tc39.es/source-map/)
+document that links the lines of the YAML output to the KCL source. The runtime
+records the path as the map's `file` entry and does not write the file. A run
+with `format = "json"` returns no map.
+
+```lua
+local result = api:run("./config/schema.k", { sourcemap_output = "schema.k.map" })
+print(result:sourcemap()) -- {"version":3,"file":"schema.k.map",...}
 ```
 
 ### Validate
