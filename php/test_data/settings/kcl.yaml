@@ -1,0 +1,11 @@
+kcl_cli_configs:
+  files:
+    - main.k
+  overrides:
+    - app.replicas=3
+  disable_none: true
+kcl_options:
+  - key: env
+    value: prod
+  - key: team
+    value: core
