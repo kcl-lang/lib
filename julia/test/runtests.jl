@@ -142,6 +142,301 @@ end
         @test !validate_code("{\"name\": \"Alice\", \"age\": 1110}", schema; format="json")
     end
 
+    @testset "facade: get indexes into lists" begin
+        result = KclLib.run(code="a = [{n = 1}, {n = [2, 3]}]\nb = {\"0\" = \"key\"}")
+        @test get(result, "a.0.n") == 1
+        @test get(result, "a.1.n.1") == 3
+        @test get(result, "b.0") == "key"
+        for path in ("a.2", "a.-1", "a.x", "a.1.n.", "a.0.n.0")
+            @test get(result, path, :missing) === :missing
+        end
+    end
+
+    @testset "facade: external_pkgs as strings" begin
+        mktempdir() do dir
+            write(joinpath(dir, "pkg.k"), "port = 80\n")
+            code = "import dep.pkg\nport = pkg.port"
+            for pkgs in (["dep=$dir"], [ExternalPkg(pkg_name="dep", pkg_path=dir)])
+                @test get(KclLib.run(code=code, external_pkgs=pkgs), "port") == 80
+            end
+        end
+        # The name ends at the first "=", and may hold multi-byte characters.
+        @test KclLib._to_external_pkgs(["é=a=b", "=x", "x"]) ==
+              [ExternalPkg(pkg_name="é", pkg_path="a=b")]
+        @test KclLib._to_arguments("env=prod") == [Argument(name="env", value="prod")]
+    end
+
+    @testset "facade: settings" begin
+        mktempdir() do dir
+            main = joinpath(dir, "main.k")
+            write(main, """
+            env = option("env")
+            size = option("size")
+            app = {replicas = 1, image = None, _tag = "v1"}
+            """)
+            settings = joinpath(dir, "kcl.yaml")
+            write(settings, """
+            kcl_cli_configs:
+              files: [main.k]
+              overrides: [app.replicas=2]
+              disable_none: true
+              show_hidden: true
+              sort_keys: true
+            kcl_options:
+              - key: env
+                value: prod
+              - key: size
+                value: 3
+            """)
+
+            result = KclLib.run(settings=settings, work_dir=dir)
+            @test yaml_string(result) ==
+                  "app:\n  _tag: v1\n  replicas: 2\nenv: prod\nsize: 3"
+
+            # An explicit scalar wins, also one that turns a flag back off.
+            result = KclLib.run(settings=[settings], work_dir=dir,
+                                disable_none=false, show_hidden=false, sort_keys=false)
+            @test yaml_string(result) == "env: prod\nsize: 3\napp:\n  replicas: 2\n  image: null"
+
+            # An explicit list adds to the file's entries.
+            result = KclLib.run(settings=settings, work_dir=dir,
+                                args=["env=dev"], overrides=["app.image=\"nginx\""])
+            @test to_dict(result) == Dict(
+                "env" => "dev", "size" => 3,
+                "app" => Dict("replicas" => 2, "image" => "nginx", "_tag" => "v1"))
+
+            extra = joinpath(dir, "extra.yaml")
+            write(extra, "kcl_cli_configs:\n  files: [main.k]\n  path_selector: [size]\n")
+            base = joinpath(dir, "base.k")
+            write(base, "base = True\n")
+            result = KclLib.run_files(base; settings=extra, work_dir=dir,
+                                      args=["size=1"], path_selector=["base"])
+            @test to_dict(documents(result)[1]) == Dict()
+            @test documents(result)[1].value == [1, true]
+
+            # Later files win, and a file without input files is fine as long
+            # as the call has some.
+            write(extra, """
+            kcl_cli_configs:
+              output: json
+              path_selector: [env]
+            kcl_options:
+              - key: env
+                value: test
+            """)
+            result = KclLib.run(settings=[settings, extra], work_dir=dir)
+            @test (yaml_string(result), json_string(result)) == ("", "\"test\"")
+            result = KclLib.run(settings=extra, code="env = option(\"env\")", format="yaml")
+            @test (yaml_string(result), json_string(result)) == ("test", "")
+            @test_throws ArgumentError KclLib.run(settings=extra)
+
+            @test_throws KclError KclLib.run(settings=joinpath(dir, "missing.yaml"))
+            write(extra, "kcl_cli_configs: [\n")
+            @test_throws KclError KclLib.run(settings=extra, code="a = 1")
+        end
+    end
+
+    @testset "facade: settings flags" begin
+        mktempdir() do dir
+            settings = joinpath(dir, "kcl.yaml")
+            write(settings, """
+            kcl_cli_configs:
+              strict_range_check: true
+              include_schema_type_path: true
+              fast_eval: true
+              verbose: 2
+              debug: true
+            """)
+            # `fast_eval` and `verbose` do not change what a run returns.
+            config, options = KclLib._load_settings([settings], "")
+            @test (config.fast_eval, config.verbose) == (true, 2)
+            @test isempty(options)
+
+            # An int32 overflow, which only the strict range check rejects.
+            code = "a = 2147483647 + 1"
+            @test_throws KclError KclLib.run(code=code, settings=settings)
+            @test get(KclLib.run(code=code, settings=settings, strict_range_check=false), "a") == 2147483648
+
+            # `debug` adds a backtrace to the error.
+            failure(; kwargs...) = try
+                KclLib.run(; code="a = {b = 1}\na.b", settings=settings, kwargs...)
+            catch e
+                e.message
+            end
+            @test occursin("backtrace", failure())
+            @test !occursin("backtrace", failure(debug=0))
+
+            code = "schema A:\n    n: int\na = A {n = 1}"
+            @test get(KclLib.run(code=code, settings=settings), "a._type") == "A"
+            result = KclLib.run(code=code, settings=settings, include_schema_type_path=false,
+                                strict_range_check=false, fast_eval=false, verbose=0, debug=0)
+            @test to_dict(result) == Dict("a" => Dict("n" => 1))
+        end
+    end
+
+    @testset "facade: logger" begin
+        code = "print(\"hello\")\na = 1"
+        io = IOBuffer()
+        result = KclLib.run(code=code, logger=io)
+        @test String(take!(io)) == "hello\n"
+        @test log_message(result) == "hello\n"
+
+        seen = String[]
+        KclLib.run(code=code, logger=text -> push!(seen, text))
+        KclLib.run(code="a = 1", logger=text -> push!(seen, text))  # no output, no call
+        @test seen == ["hello\n"]
+
+        # A failed run hands over its output before the error is raised.
+        @test_throws KclError KclLib.run(code="print(\"last words\")\nassert False, \"boom\"", logger=io)
+        @test String(take!(io)) == "last words\n"
+
+        # A bad logger is rejected before the run, which would fail too.
+        @test_throws ArgumentError KclLib.run(code="a = = 1", logger="stdout")
+    end
+
+    @testset "facade: sourcemap_output and fast_eval" begin
+        code = "a = 1\nb = a + 1"
+        @test sourcemap(KclLib.run(code=code)) == ""
+        mktempdir() do dir
+            path = joinpath(dir, "main.k.map")
+            result = KclLib.run(code=code, sourcemap_output=path)
+            sourcemap_doc = KclLib._json_parse(sourcemap(result))
+            @test (sourcemap_doc["version"], sourcemap_doc["file"]) == (3, path)
+            @test !isempty(sourcemap_doc["mappings"])
+            @test !ispath(path)
+            @test sourcemap(KclLib.run(code=code, sourcemap_output=path, format="json")) == ""
+        end
+        @test get(KclLib.run(code=code, fast_eval=true), "b") == 2
+    end
+
+    @testset "facade: documents" begin
+        stream(docs; kwargs...) =
+            documents(KclLib.run(code="import manifests\nmanifests.yaml_stream([$docs])"; kwargs...))
+
+        plain = KclLib.run(code="a = 1")
+        doc = only(documents(plain))
+        @test (doc.value, doc.yaml, doc.json) == (Dict("a" => 1), "a: 1", "{\"a\": 1}")
+
+        docs = stream("{kind = \"A\", l = [1]}, {kind = \"B\"}")
+        @test [yaml_string(d) for d in docs] == ["kind: A\nl:\n- 1", "kind: B"]
+        @test [json_string(d) for d in docs] == ["{\"kind\": \"A\", \"l\": [1]}", "{\"kind\": \"B\"}"]
+        @test [get(d, "kind") for d in docs] == ["A", "B"]
+        @test get(docs[1], "l.0") == 1
+        @test to_dict(docs[2]) == Dict("kind" => "B")
+
+        # The runtime has no JSON for a list, scalar or None document of a
+        # stream, but one value for each mapping inside a list.
+        docs = stream("""
+            [{in = 1, x = [{deep = 1}]}, [[{in = 2}], "a: b"], {}, {"k\\ny" = 3}], {kind = "A"},
+            None, "kind: B", 1, {"a: b" = 2}, {"it's" = [], z = 1}, {"k\\ny" = 4}, {}""")
+        values = [nothing, Dict("kind" => "A"), nothing, nothing, nothing, Dict("a: b" => 2),
+                  Dict("it's" => [], "z" => 1), Dict("k\ny" => 4), Dict()]
+        @test [d.value for d in docs] == values
+        @test [isempty(d.json) for d in docs] == [v === nothing for v in values]
+        @test !any(d -> isempty(d.yaml), docs)
+        @test docs[3].yaml == "null"
+        @test get(docs[1], "in", 0) == 0
+        @test to_dict(docs[1]) == Dict()
+
+        # As many values as documents, but not of the same shape.
+        docs = stream("[{in = 1}], {kind = \"A\"}")
+        @test [d.value for d in docs] == [nothing, Dict("kind" => "A")]
+
+        # Comments in the separator the program sets.
+        result = KclLib.run(code="""
+            import manifests
+            manifests.yaml_stream([{a = 1}, {a = 2}], opts={sep = "--- # two\\n# next"})""")
+        @test [d.value for d in documents(result)] == [Dict("a" => 1), Dict("a" => 2)]
+
+        # One format only.
+        docs = stream("{a = 1}, {a = 2}"; format="json")
+        @test [(get(d, "a"), d.yaml) for d in docs] == [(1, ""), (2, "")]
+        docs = stream("{a = 1}, {a = 2}"; format="yaml")
+        @test [(get(d, "a"), d.yaml) for d in docs] == [(nothing, "a: 1"), (nothing, "a: 2")]
+
+        # A selected list or scalar is one document with its own value.
+        result = KclLib.run(code="a = [1, {b = 2}]", path_selector=["a"])
+        @test only(documents(result)).value == [1, Dict("b" => 2)]
+        @test get(result, "1.b") == 2
+        @test only(documents(KclLib.run(code="a = \"x: y\"", path_selector=["a"]))).value == "x: y"
+        @test isempty(documents(KCLResult(ExecProgramResult())))
+        # A long string does not exhaust the regex engine's stack.
+        long = "'" * "ab''"^500_000 * "'"
+        @test only(documents(KCLResult(ExecProgramResult(yaml_result=long)))).yaml == long
+    end
+
+    @testset "facade: a result reads its first document" begin
+        code(docs) = "import manifests\nmanifests.yaml_stream([$docs])"
+        result = KclLib.run(code=code("{kind = \"A\"}, {kind = \"B\"}"))
+        @test get(result, "kind") == "A"
+        @test to_dict(result) == Dict("kind" => "A")
+
+        # Not the mapping inside it, nor the next document.
+        result = KclLib.run(code=code("[{kind = \"in\"}], {kind = \"B\"}"))
+        @test get(result, "kind") === nothing
+        @test to_dict(result) == Dict()
+    end
+
+    @testset "facade: validate options" begin
+        code = "schema First:\n    a: int\n\nschema Pet:\n    name: str\n"
+        data = "{\"name\": \"Rex\"}"
+        @test !validate_code(data, code)  # the first schema
+        @test validate_code(data, code; schema="Pet")
+        @test validate_code("name: Rex", code; schema="Pet", format="yaml")
+
+        # The data is assigned to `attribute_name` in the generated program.
+        taken = "value = 1\n" * code
+        @test !validate_code(data, taken; schema="Pet", attribute_name="value")
+        @test validate_code(data, taken; schema="Pet", attribute_name="pet")
+
+        mktempdir() do dir
+            write(joinpath(dir, "pkg.k"), "schema Pet:\n    name: str\n")
+            code = "import dep.pkg\nschema Owner:\n    pet: pkg.Pet\n"
+            for (name, ok) in ("\"Rex\"" => true, "1" => false)
+                @test validate_code("{\"pet\": {\"name\": $name}}", code;
+                                    schema="Owner", external_pkgs=["dep=$dir"]) == ok
+            end
+        end
+    end
+
+    @testset "facade: validate_file" begin
+        mktempdir() do dir
+            path(name) = joinpath(dir, name)
+            write(path("kcl.mod"), "[package]\nname = \"app\"\n")
+            write(path("port.k"), "type Port = 80 | 443\n")
+            write(path("helper.k"), "type Name = \"web\" | \"\U1f600\"\n")
+            # `helper` is a relative import, `Port` comes from the same package.
+            write(path("app.k"), """
+            import .helper
+            schema App:
+                name: helper.Name
+                port: Port
+            schema Other:
+                x: int
+            """)
+            write(path("app.yaml"), "name: web\nport: 80\n")
+            write(path("bad.yaml"), "name: web\nport: 81\n")
+            write(path("app.JSON"), "{\"name\": \"\\ud83d\\ude00\", \"port\": 443}")
+
+            @test validate_file(path("app.yaml"), path("app.k"))
+            @test !validate_file(path("bad.yaml"), path("app.k"))
+            @test !validate_file(path("app.yaml"), path("app.k"); schema="Other")
+            # YAML has no surrogate pair escapes, so this needs the JSON reader.
+            @test validate_file(path("app.JSON"), path("app.k"))
+            @test !validate_file(path("app.JSON"), path("app.k"); format="yaml")
+
+            for (data, schema) in (("no.yaml", "app.k"), ("app.yaml", "no.k"))
+                err = try
+                    validate_file(path(data), path(schema))
+                catch e
+                    e
+                end
+                @test err isa KclError
+                @test occursin(path("no."), err.message)
+            end
+        end
+    end
+
     @testset "parse_program" begin
         result = parse_program(ParseProgramArgs(paths=[SCHEMA_K]))
         @test length(result.paths) == 1
