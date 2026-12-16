@@ -62,7 +62,8 @@ foreach ($module->body as $stmt) {
 // Build AST nodes ergonomically
 $one = KclLib\Ast\AstBuild::numberLit(value: KclLib\Ast\AstBuild::numberLitValue('Int', 1));
 
-// Host KCL plugins: a PHP callable receives kcl_plugin.<module>.<method>
+// Host KCL plugins: a PHP callable receives kcl_plugin.<module>.<method> and
+// its JSON arguments, and returns the JSON result (under 64 KiB)
 $client = new ServiceClient(null, function (string $method, string $args, string $kwargs): string {
     return '"joined"';
 });
@@ -74,6 +75,10 @@ services' declaration order. Arguments accept the generated message classes
 or plain arrays (converted through the protobuf-JSON codec). A native-side
 failure — an unknown RPC, malformed request, or a KCL error — arrives with
 the `ERROR:` prefix and is raised as `KclLib\KclException`.
+
+An exception thrown by a plugin callable fails the KCL program, with the
+exception's message in the result's `err_message`. So does a result that isn't
+JSON or is too large.
 
 ## Layout
 
