@@ -163,6 +163,248 @@ b: 2]], result:yaml())
           string.find(result:yaml(), "_type: sub.AppConfig", 1, true)
         )
       end)
+
+      it("only changes the _type attributes of the output", function()
+        local code = [=[
+import typepath.sub
+
+items = [[sub.AppConfig {replicas = 1}], sub.AppConfig {replicas = 2}]
+data = {
+    empty = []
+    none = None
+    list = [1, None, 2]
+    word = "yes"
+    date = "2020-01-01"
+    ratio = 1.0
+    text = "_type: sub.AppConfig\n  _type: sub.AppConfig"
+    quote = "\"_type\": \"sub.AppConfig\""
+    "b\nk" = sub.AppConfig {replicas = 3}
+}]=]
+        local external_pkgs = { "typepath=./spec/test_data/typepath" }
+        local full = api:run(code, {
+          external_pkgs = external_pkgs,
+          full_schema_type_path = true,
+        })
+        local short = api:run(code, {
+          external_pkgs = external_pkgs,
+          include_schema_type_path = true,
+        })
+        assert.are.equal(
+          [[
+items:
+- - replicas: 1
+    _type: AppConfig
+- replicas: 2
+  _type: AppConfig
+data:
+  empty: []
+  none: null
+  list:
+  - 1
+  - null
+  - 2
+  word: 'yes'
+  date: '2020-01-01'
+  ratio: 1.0
+  text: |-
+    _type: sub.AppConfig
+      _type: sub.AppConfig
+  quote: '"_type": "sub.AppConfig"'
+  ? |-
+    b
+    k
+  : replicas: 3
+    _type: AppConfig]],
+          short:yaml()
+        )
+        local path = '"_type": "typepath.sub.AppConfig"'
+        assert.is_not_nil(string.find(full:json(), path, 1, true))
+        assert.are.equal(
+          (full:json():gsub(path, '"_type": "AppConfig"')),
+          short:json()
+        )
+      end)
+    end)
+
+    describe("documents", function()
+      local function stream(documents, opts)
+        local code = "import manifests\nmanifests.yaml_stream(["
+          .. documents
+          .. "])"
+        return api:run(code, opts)
+      end
+
+      it("returns the one document of a plain run", function()
+        local result = api:run("a = {b = [1, {c = False}]}")
+        local documents = result:documents()
+        assert.are.equal(1, #documents)
+        assert.are.equal(result:yaml(), documents[1]:yaml())
+        assert.are.equal(result:json(), documents[1]:json())
+        assert.are.equal(1, documents[1]:object().a.b[1])
+        -- Path segments are zero-based, as in KCL.
+        assert.are.equal(1, documents[1]:get("a.b.0"))
+        assert.is_false(result:get("a.b.1.c"))
+        assert.is_nil(result:get("a.b.2"))
+        assert.is_nil(result:get("a.b.x"))
+      end)
+
+      it("splits a stream", function()
+        local result = stream('{kind = "A"}, {kind = "B"}')
+        local documents = result:documents()
+        assert.are.equal(2, #documents)
+        assert.are.equal("kind: B", documents[2]:yaml())
+        assert.are.equal('{"kind": "B"}', documents[2]:json())
+        assert.are.same({ kind = "B" }, documents[2]:object())
+        assert.are.equal("B", documents[2]:get("kind"))
+        -- The result itself reads the first one.
+        assert.are.equal("A", result:get("kind"))
+        assert.are.same({ kind = "A" }, result:object())
+      end)
+
+      it("never hands out the JSON of another document", function()
+        local result = stream(table.concat({
+          '[{kind = "in", l = [{x = 1}]}, [[{x = 2}], "a: b"], {}, {"k\\ny" = 3}]',
+          '{kind = "A"}',
+          "None",
+          '"kind: B"',
+          "1",
+          '{"a: b" = 2}',
+          '{"it\'s: x" = [], z = 1}',
+          '{"k\\ny" = 4}',
+          "{}",
+        }, ", "))
+        local texts = {}
+        for i, document in ipairs(result:documents()) do
+          texts[i] = document:json()
+        end
+        assert.are.same({
+          "",
+          '{"kind": "A"}',
+          "",
+          "",
+          "",
+          '{"a: b": 2}',
+          '{"it\'s: x": [], "z": 1}',
+          '{"k\\ny": 4}',
+          "{}",
+        }, texts)
+        assert.are.equal("null", result:documents()[3]:yaml())
+        assert.is_nil(result:documents()[1]:object())
+        assert.is_nil(result:documents()[1]:get("kind"))
+        -- The first document is a list, not the mapping inside it.
+        assert.is_nil(result:get("kind"))
+        assert.are.same({}, result:object())
+      end)
+
+      it("compares the shapes when the counts agree", function()
+        local documents = stream('[{kind = "in"}], {kind = "A"}'):documents()
+        assert.is_nil(documents[1]:object())
+        assert.are.equal("A", documents[2]:get("kind"))
+      end)
+
+      it("accepts comments in the separator", function()
+        local code = [[
+import manifests
+manifests.yaml_stream([{a = 1}, {a = 2}], opts = {sep = "--- # x\n# next"})]]
+        local result = api:run(code)
+        assert.are.equal(2, #result:documents())
+        assert.are.equal(2, result:documents()[2]:get("a"))
+      end)
+
+      it("reads a run with one format only", function()
+        local documents =
+          stream("{a = 1}, {a = 2}", { format = "json" }):documents()
+        assert.are.equal("", documents[2]:yaml())
+        assert.are.equal(2, documents[2]:get("a"))
+        documents = stream("{a = 1}, {a = 2}", { format = "yaml" }):documents()
+        assert.are.equal("a: 2", documents[2]:yaml())
+        assert.are.equal("", documents[2]:json())
+        assert.is_nil(documents[2]:get("a"))
+      end)
+
+      it("keeps the value of a selected list or scalar", function()
+        local function select(value)
+          return api:run("a = " .. value, { selectors = { "a" } })
+        end
+        assert.are.equal(2, select("[1, {b = 2}]"):get("1.b"))
+        assert.are.equal("x: y", select('"x: y"'):object())
+        assert.is_false(select("False"):object())
+        assert.are.same({}, select("None"):object())
+      end)
+
+      it("is empty for a failed run", function()
+        local result = api:run("a =", { strict = false })
+        assert.are.same({}, result:documents())
+        assert.are.same({}, result:object())
+        assert.is_nil(result:get("a"))
+      end)
+    end)
+
+    describe("logger", function()
+      local code = 'print("hello")\na = 1'
+
+      it("hands the print output to a function", function()
+        local seen = {}
+        local function logger(text)
+          seen[#seen + 1] = text
+        end
+        assert.are.equal(
+          "hello\n",
+          api:run(code, { logger = logger }):log_message()
+        )
+        api:run("a = 1", { logger = logger }) -- no output, no call
+        assert.are.same({ "hello\n" }, seen)
+      end)
+
+      it("writes the print output to a file", function()
+        local file = assert(io.tmpfile())
+        api:run(code, { logger = file })
+        file:seek("set")
+        assert.are.equal("hello\n", file:read("*a"))
+        file:close()
+      end)
+
+      it("keeps the print output of a failed run", function()
+        local failing = 'print("last words")\nassert False, "boom"'
+        for _, strict in ipairs({ true, false }) do
+          local seen
+          local ok = pcall(api.run, api, failing, {
+            strict = strict,
+            logger = function(text)
+              seen = text
+            end,
+          })
+          assert.are.equal(not strict, ok)
+          assert.are.equal("last words\n", seen)
+        end
+      end)
+
+      it("rejects a bad logger before the run", function()
+        for _, logger in ipairs({ "stdout", 1, {} }) do
+          local ok, err = pcall(api.run, api, "a =", { logger = logger })
+          assert.is_false(ok)
+          assert.is_not_nil(string.find(err, "run: logger must be", 1, true))
+        end
+      end)
+    end)
+
+    describe("sourcemap_output", function()
+      it("returns the source map of the YAML output", function()
+        local path = os.tmpname()
+        os.remove(path)
+        local result = api:run("a = 1\nb = 2", { sourcemap_output = path })
+        local sourcemap = json.decode(result:sourcemap())
+        assert.are.equal(3, sourcemap.version)
+        assert.are.equal(path, sourcemap.file)
+        assert.are.equal(2, #sourcemap.mappings)
+        assert.is_nil(io.open(path, "r")) -- the runtime writes no file
+      end)
+
+      it("returns an empty string without one", function()
+        assert.are.equal("", api:run("a = 1"):sourcemap())
+        local opts = { sourcemap_output = "main.k.map", format = "json" }
+        assert.are.equal("", api:run("a = 1", opts):sourcemap())
+      end)
     end)
   end)
 
