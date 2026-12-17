@@ -190,6 +190,23 @@ puts result.yaml_result
 
 See [here](./ruby/) for the initial version build notes.
 
+### PHP
+
+Like the Julia binding, the PHP one builds no Rust code: it calls the prebuilt
+`libkcl` shared library through PHP's FFI extension (see
+[php/README.md](php/README.md) for the installation and the `KCL_PHP_LIB`
+override).
+
+Write the code
+
+```php
+use KclLib\Kcl;
+use KclLib\KclOptions;
+
+$results = Kcl::runFiles('main.k', new KclOptions(args: ['env' => 'prod']));
+echo $results->first()->yamlDocument;
+```
+
 ### Julia
 
 Unlike the other bindings, the Julia binding does not build any Rust code: it

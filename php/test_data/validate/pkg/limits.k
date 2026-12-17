@@ -1,0 +1,2 @@
+schema Limits:
+    cpu: int
