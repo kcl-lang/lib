@@ -642,7 +642,9 @@ list_method() = _rpc("BuiltinService.ListMethod", ListMethodArgs(), ListMethodRe
 
 Ergonomic wrapper around an [`ExecProgramResult`](@ref) in the spirit of
 kcl-go's `kcl.KCLResult`: keeps the raw JSON/YAML output and offers
-dotted-path `get` access over the parsed JSON document.
+dotted-path `get` access over the parsed JSON document. [`documents`](@ref)
+splits a `manifests.yaml_stream` into its documents; `get` and `to_dict` read
+the first one.
 
 Normally produced by [`run`](@ref), [`run_files`](@ref) or [`must_run`](@ref);
 `KCLResult(raw)` wraps any raw result returned by [`exec_program`](@ref).
@@ -658,41 +660,52 @@ yaml_string(r::KCLResult) = r.raw.yaml_result
 json_string(r::KCLResult) = r.raw.json_result
 
 """
+    log_message(r::KCLResult) -> String
+
+What the run logged, i.e. the output of its `print()` calls. The `logger`
+keyword of [`run`](@ref) receives the same text, also when the run fails.
+"""
+log_message(r::KCLResult) = r.raw.log_message
+
+"""
+    sourcemap(r::KCLResult) -> String
+
+The Source Map v3 document (JSON) requested with the `sourcemap_output` keyword
+of [`run`](@ref), mapping the YAML output to the KCL source. Empty when none
+was requested, and for a `format="json"` run.
+"""
+sourcemap(r::KCLResult) = r.raw.sourcemap
+
+"""
     to_dict(r::KCLResult) -> Dict{String,Any}
 
-Parse `json_result` into a plain dictionary; the runtime always emits a JSON
-mirror alongside the YAML. Returns an empty dict when the result carries no
-JSON object.
+Parse the JSON of the run's first document into a plain dictionary. Returns an
+empty dict when that document is not a mapping or has no JSON, as in a
+`format="yaml"` run. Use [`documents`](@ref) to read the others.
 """
 function to_dict(r::KCLResult)::Dict{String,Any}
-    text = strip(r.raw.json_result)
-    isempty(text) && return Dict{String,Any}()
-    value = _json_parse(text)
-    return value isa AbstractDict ? Dict{String,Any}(value) : Dict{String,Any}()
+    docs = documents(r)
+    return isempty(docs) ? Dict{String,Any}() : to_dict(first(docs))
 end
 
 """
     get(r::KCLResult, path::AbstractString, default=nothing)
 
-Look up `path` (`.`-separated keys, e.g. `"app.replicas"`) in the parsed JSON
-document. Returns `default` as soon as any segment is missing.
+Look up `path` in the JSON of the run's first document: `.`-separated keys,
+where an integer is a zero-based index into a list, as in KCL. Returns
+`default` as soon as any segment is missing. Use [`documents`](@ref) to read
+the other documents.
 
 ```julia
-result = KclLib.run(code="a = {b = {c = 42}}")
-get(result, "a.b.c")   # 42
-get(result, "a.x", 0)  # 0
+result = KclLib.run(code="a = {b = {c = 42}, d = [{e = 1}]}")
+get(result, "a.b.c")    # 42
+get(result, "a.d.0.e")  # 1
+get(result, "a.x", 0)   # 0
 ```
 """
 function Base.get(r::KCLResult, path::AbstractString, default=nothing)
-    value = to_dict(r)
-    for part in split(path, '.')
-        if value isa AbstractDict && haskey(value, part)
-            value = value[part]
-        else
-            return default
-        end
-    end
-    return value
+    docs = documents(r)
+    return isempty(docs) ? default : get(first(docs), path, default)
 end
 
 # Minimal JSON reader covering exactly what the runtime emits in
@@ -890,27 +903,55 @@ function _json_number!(p)
     return float_val
 end
 
+include("documents.jl")
+
 # `run` accepts `Argument`s or plain "key=value" strings (the kcl `-D`
-# spelling) for its `args` keyword.
-_to_arguments(list::AbstractVector{Argument}) = Argument[item for item in list]
-_to_arguments(list::Tuple) = _to_arguments(collect(list))
-_to_arguments(s::AbstractString) = _to_arguments([s])
-function _to_arguments(list::AbstractVector{<:AbstractString})
-    out = Argument[]
-    for kv in list
-        eq = findfirst('=', kv)
-        (eq === nothing || eq == 1) && continue  # the Go guard: Index(kv, "=") > 0
-        push!(out, Argument(String(kv[1:eq - 1]), String(kv[eq + 1:end])))
+# spelling) for its `args` keyword, and `ExternalPkg`s or "name=path" strings
+# (`-E`) for `external_pkgs`.
+_to_arguments(list) = _from_specs(Argument, list)
+_to_external_pkgs(list) = _from_specs(ExternalPkg, list)
+
+_from_specs(::Type{T}, spec::AbstractString) where {T} = _from_specs(T, [spec])
+function _from_specs(::Type{T}, list)::Vector{T} where {T}
+    out = T[]
+    for item in list
+        if item isa AbstractString
+            eq = findfirst('=', item)
+            (eq === nothing || eq == 1) && continue  # the Go guard: Index(kv, "=") > 0
+            push!(out, T(item[1:prevind(item, eq)], item[eq + 1:end]))
+        else
+            push!(out, item)
+        end
     end
     return out
 end
-_to_arguments(list) = Argument[item for item in list]
 
 _file_list(files::AbstractString) = [String(files)]
 _file_list(files::AbstractVector{<:AbstractString}) = String.(files)
+_file_list(::Nothing) = String[]
+
+# Load the `kcl.yaml` files of the `settings` keyword. The runtime parses and
+# merges them, resolves their relative `files` entries against `work_dir` and
+# renders the `kcl_options` values as KCL literals.
+function _load_settings(files::Vector{String}, work_dir::AbstractString)
+    isempty(files) && return CliConfig(), Argument[]
+    loaded = load_settings_files(LoadSettingsFilesArgs(
+        work_dir=isempty(work_dir) ? "." : String(work_dir), files=files))
+    config = something(loaded.kcl_cli_configs, CliConfig())
+    return config, Argument[Argument(kv.key, kv.value) for kv in loaded.kcl_options]
+end
+
+# Turn the `logger` keyword into a function taking the log text.
+_log_sink(::Nothing) = text -> nothing
+_log_sink(io::IO) = text -> print(io, text)
+function _log_sink(logger)
+    applicable(logger, "") || throw(ArgumentError(
+        "KclLib.run: `logger` must be an IO or callable with a String, got $(typeof(logger))"))
+    return logger
+end
 
 """
-    run(; code=nothing, files=nothing, kwargs...) -> KCLResult
+    run(; code=nothing, files=nothing, settings=nothing, logger=nothing, kwargs...) -> KCLResult
 
 Evaluate KCL from in-memory `code` and/or `files` and return a
 [`KCLResult`](@ref). Convenience keywords `code` and `files` append to the
@@ -918,7 +959,22 @@ lower-level `k_code_list` / `k_filename_list`; the remaining keywords mirror
 the `ExecProgramArgs` fields (`args`, `overrides`, `path_selector`,
 `sort_keys`, `disable_none`, `show_hidden`, `include_schema_type_path`,
 `work_dir`, `format`, `error_format`, `strict_range_check`, `compile_only`,
-`verbose`, `debug`, `external_pkgs`, ...).
+`fast_eval`, `verbose`, `debug`, `external_pkgs`, `sourcemap_output`, ...).
+`args` and `external_pkgs` also take `"name=value"` strings.
+
+- `settings` is the path of a `kcl.yaml` settings file, or a list of them, to
+  use as the base of the run (kcl-go's `WithSettings`). The other keywords add
+  to the file's lists (`files`, `overrides`, `path_selector`, `kcl_options`)
+  and replace its other values, so `disable_none=false` turns the file's
+  `disable_none: true` back off. Its relative `files` entries resolve against
+  `work_dir`, which defaults to the current directory. The runtime reads `code`
+  as the content of the first input file, in place of the file's first entry.
+- `logger` receives the output of the run's `print()` calls (kcl-go's
+  `WithLogger`): an `IO` is written to, anything else is called with the text.
+  It is also called when the run fails, before the error is raised, and not at
+  all when there is no output.
+- `sourcemap_output` requests a source map, see [`sourcemap`](@ref). The
+  runtime records the path as the map's `file` entry and writes no file.
 
 Raises [`KclError`](@ref) when the runtime reports an error — unlike
 kcl-go's `kcl.Run`, no error value is returned.
@@ -931,10 +987,12 @@ kcl-go's `kcl.Run`, no error value is returned.
 KclLib.run(code="a = 1")
 KclLib.run(files=["main.k", "base.k"], overrides=["replicas=3"])
 KclLib.run(code="env = option(\\"env\\")", args=["env=prod"])
+KclLib.run(settings="kcl.yaml", disable_none=false, logger=stderr)
 ```
 """
 function run(; code::Union{AbstractString,Nothing}=nothing,
                files::Union{AbstractString,AbstractVector{<:AbstractString},Nothing}=nothing,
+               settings::Union{AbstractString,AbstractVector{<:AbstractString},Nothing}=nothing,
                k_filename_list::AbstractVector{<:AbstractString}=String[],
                k_code_list::AbstractVector{<:AbstractString}=String[],
                args=Argument[],
@@ -943,46 +1001,54 @@ function run(; code::Union{AbstractString,Nothing}=nothing,
                work_dir::AbstractString="",
                format::AbstractString="",
                error_format::AbstractString="",
-               sort_keys::Bool=false,
-               disable_none::Bool=false,
-               show_hidden::Bool=false,
-               include_schema_type_path::Bool=false,
+               sort_keys::Union{Bool,Nothing}=nothing,
+               disable_none::Union{Bool,Nothing}=nothing,
+               show_hidden::Union{Bool,Nothing}=nothing,
+               include_schema_type_path::Union{Bool,Nothing}=nothing,
                disable_yaml_result::Bool=false,
-               strict_range_check::Bool=false,
+               strict_range_check::Union{Bool,Nothing}=nothing,
                compile_only::Bool=false,
+               fast_eval::Union{Bool,Nothing}=nothing,
                print_override_ast::Bool=false,
-               verbose::Integer=0,
-               debug::Integer=0,
-               external_pkgs::AbstractVector{ExternalPkg}=ExternalPkg[])::KCLResult
-    filenames = String[]
-    files !== nothing && append!(filenames, _file_list(files))
-    append!(filenames, String.(k_filename_list))
+               verbose::Union{Integer,Nothing}=nothing,
+               debug::Union{Integer,Nothing}=nothing,
+               external_pkgs=ExternalPkg[],
+               sourcemap_output::AbstractString="",
+               logger=nothing)::KCLResult
+    sink = _log_sink(logger)  # checked before the run
+    config, options = _load_settings(_file_list(settings), work_dir)
+    filenames = String[config.files; _file_list(files); k_filename_list]
     codes = String[]
     code !== nothing && push!(codes, String(code))
     append!(codes, String.(k_code_list))
-    isempty(filenames) && isempty(codes) &&
-        throw(ArgumentError("KclLib.run: at least one of `code` or `files` must be provided"))
+    isempty(filenames) && isempty(codes) && throw(ArgumentError(
+        "KclLib.run: at least one of `code` or `files` must be provided" *
+        (settings === nothing ? "" : ", as the settings files list no input files")))
     result = exec_program(ExecProgramArgs(
         work_dir=String(work_dir),
         k_filename_list=filenames,
         k_code_list=codes,
-        args=_to_arguments(args),
-        overrides=String.(overrides),
-        path_selector=String.(path_selector),
-        sort_keys=sort_keys,
-        disable_none=disable_none,
-        show_hidden=show_hidden,
-        include_schema_type_path=include_schema_type_path,
+        args=Argument[options; _to_arguments(args)],
+        overrides=String[config.overrides; overrides],
+        path_selector=String[config.path_selector; path_selector],
+        sort_keys=something(sort_keys, config.sort_keys),
+        disable_none=something(disable_none, config.disable_none),
+        show_hidden=something(show_hidden, config.show_hidden),
+        include_schema_type_path=something(include_schema_type_path, config.include_schema_type_path),
         disable_yaml_result=disable_yaml_result,
-        strict_range_check=strict_range_check,
+        strict_range_check=something(strict_range_check, config.strict_range_check),
         compile_only=compile_only,
+        fast_eval=something(fast_eval, config.fast_eval),
         print_override_ast=print_override_ast,
-        verbose=Int32(verbose),
-        debug=Int32(debug),
-        external_pkgs=ExternalPkg[external_pkgs...],
+        verbose=Int32(something(verbose, config.verbose)),
+        debug=Int32(something(debug, config.debug)),
+        external_pkgs=_to_external_pkgs(external_pkgs),
         error_format=String(error_format),
-        format=String(format),
+        format=String(isempty(format) ? config.output : format),
+        sourcemap_output=String(sourcemap_output),
     ))
+    # As in kcl-go, the log goes out first, so a failed run keeps its output.
+    isempty(result.log_message) || sink(result.log_message)
     isempty(result.err_message) || throw(KclError(result.err_message))
     return KCLResult(result)
 end
@@ -1013,17 +1079,66 @@ must_run(files::Union{AbstractString,AbstractVector{<:AbstractString}}; kwargs..
     run_files(files; kwargs...)
 
 """
-    validate_code(data::AbstractString, code::AbstractString; format::AbstractString="json") -> Bool
+    validate_code(data::AbstractString, code::AbstractString; format="json", schema="",
+                  attribute_name="", external_pkgs=ExternalPkg[]) -> Bool
 
 Convenience wrapper around `validate_code(::ValidateCodeArgs)`: validate
 `data` against the schema given as a `code` string, entirely in memory.
 Returns `true` when the runtime reports success; when it returns `false`,
 the detailed message is available from the raw wrapper.
+
+The keywords are the fields of kcl-go's `ValidateOptions`:
+
+- `format`: the format of the data, `"json"` or `"yaml"`.
+- `schema`: the schema to check against, by default the first one in `code`.
+- `attribute_name`: the name of the attribute the runtime assigns the data to
+  in the program it generates. A name that `code` already defines fails.
+- `external_pkgs`: the packages `code` imports, as `ExternalPkg`s or
+  `"name=path"` strings.
 """
 function validate_code(data::AbstractString, code::AbstractString;
-                       format::AbstractString="json")::Bool
+                       format::AbstractString="json",
+                       schema::AbstractString="",
+                       attribute_name::AbstractString="",
+                       external_pkgs=ExternalPkg[])::Bool
     result = validate_code(ValidateCodeArgs(
-        data=String(data), code=String(code), format=String(format)))
+        data=String(data), code=String(code), format=String(format), schema=String(schema),
+        attribute_name=String(attribute_name), external_pkgs=_to_external_pkgs(external_pkgs)))
+    return result.success
+end
+
+"""
+    validate_file(data_file::AbstractString, schema_file::AbstractString; format="", schema="",
+                  attribute_name="", external_pkgs=ExternalPkg[]) -> Bool
+
+Validate a JSON or YAML file against a KCL file, like kcl-go's `Validate`. The
+runtime reads both, so the relative imports of `schema_file` resolve, and so do
+the other files of its `kcl.mod` package.
+
+The result and the keywords are those of [`validate_code`](@ref), except that
+`format` defaults to `"json"` for a `.json` file and to `"yaml"` for any other.
+Raises [`KclError`](@ref) when a file does not exist.
+
+```julia
+validate_file("app.yaml", "schemas/app.k"; schema="App")
+```
+"""
+function validate_file(data_file::AbstractString, schema_file::AbstractString;
+                       format::AbstractString="",
+                       schema::AbstractString="",
+                       attribute_name::AbstractString="",
+                       external_pkgs=ExternalPkg[])::Bool
+    # The runtime reports these as a failed validation, which `false` could
+    # not tell apart from invalid data.
+    isfile(data_file) || throw(KclError("cannot find the data file $data_file"))
+    isfile(schema_file) || throw(KclError("cannot find the schema file $schema_file"))
+    if isempty(format)
+        format = lowercase(splitext(data_file)[2]) == ".json" ? "json" : "yaml"
+    end
+    result = validate_code(ValidateCodeArgs(
+        datafile=String(data_file), file=String(schema_file), format=String(format),
+        schema=String(schema), attribute_name=String(attribute_name),
+        external_pkgs=_to_external_pkgs(external_pkgs)))
     return result.success
 end
 
@@ -1046,7 +1161,8 @@ export call, KclError,
     list_method,
     register_plugin, plugin_registered, disable_plugins, has_plugins,
     PluginMethod,
-    KCLResult, yaml_string, json_string, to_dict
+    KCLResult, KCLDocument, documents, yaml_string, json_string, to_dict,
+    log_message, sourcemap, validate_file
 
 # Typed AST (src/ast.jl). Every struct and abstract type is exported - callers
 # dispatch with `isa` / `node_type`, so the variant names are the API. The

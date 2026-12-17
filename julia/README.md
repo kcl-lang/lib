@@ -80,6 +80,121 @@ Two proto field names are Julia keywords and are generated with a trailing
 underscore: `KclType.type_` (the type name, e.g. `"int"`) and
 `KclType.function_` (the optional function signature).
 
+## High-level API
+
+`KclLib.run` mirrors the Go SDK's `kcl` package: it takes code and/or files plus
+keyword options, raises a `KclError` when the program fails (a failed `assert`
+or `check` included) and returns a `KCLResult` to read values from. `run`,
+`run_files` and `must_run` are not exported, because `Base.run` owns the name.
+
+```julia
+using KclLib
+
+result = KclLib.run(code="app = {replicas = 2, ports = [80, 443]}")
+get(result, "app.replicas")          # 2
+get(result, "app.ports.0")           # 80, list indexes start at 0 as in KCL
+get(result, "app.image", "nginx")    # "nginx", the path is missing
+to_dict(result)                      # the whole document as a Dict
+yaml_string(result)                  # the raw YAML output
+
+KclLib.run_files("main.k";           # or a list of files
+    args=["env=prod"],               # option("env")
+    overrides=["app.replicas=3"],
+    external_pkgs=["k8s=../k8s"],
+    disable_none=true,
+)
+```
+
+The keywords are the fields of `ExecProgramArgs`, plus `settings` and `logger`.
+
+### Settings files
+
+`settings` takes one or more `kcl.yaml` files, like kcl-go's `WithSettings`. The
+runtime loads them and they form the base of the run. The other keywords then
+add to the file's lists (`files`, `overrides`, `path_selector`, `kcl_options`)
+or replace its other values. So `disable_none=false` turns a file's
+`disable_none: true` back off, and `args=["env=dev"]` wins over the file's `env`
+option while its other options still apply.
+
+```julia
+KclLib.run(settings="deploy/kcl.yaml", work_dir="deploy")
+KclLib.run(settings="deploy/kcl.yaml", work_dir="deploy", args=["env=dev"], disable_none=false)
+```
+
+Relative `files` entries of a settings file resolve against `work_dir` (default:
+the current directory). Its `output` sets `format`. The runtime does not return
+its `package_maps`, so pass those packages as `external_pkgs`. It also reads
+`code` as the content of the first input file, so `run(code=..., settings=...)`
+evaluates `code` in place of the first file the settings list.
+
+### Documents of a stream
+
+`documents` splits the output of `manifests.yaml_stream` into its documents.
+`get` and `to_dict` on the result itself read the first one.
+
+```julia
+result = KclLib.run(code="""
+import manifests
+
+manifests.yaml_stream([{kind = "Deployment"}, {kind = "Service"}])
+""")
+for doc in documents(result)
+    println(get(doc, "kind"))        # also to_dict(doc), doc.value
+    println(doc.yaml)                # and doc.json
+end
+```
+
+In a stream of several documents the runtime emits JSON for the mappings only.
+A list, scalar or `None` document has the `value` `nothing` and an empty `json`;
+its `yaml` is always there.
+
+### Logging
+
+`logger` receives the output of the program's `print()` calls: an `IO` is
+written to, anything else is called with the text. It is called before a failed
+run raises its error, so the output up to that point is not lost.
+
+```julia
+KclLib.run(code="print(\"hello\")", logger=stderr)
+KclLib.run(code="print(\"hello\")", logger=text -> @info("kcl", text))
+log_message(KclLib.run(code="print(\"hello\")"))  # "hello\n"
+```
+
+### Source maps
+
+`sourcemap_output` requests a [Source Map v3](https://tc39.es/source-map/)
+document that links the lines of the YAML output to the KCL source. The runtime
+records the path as the map's `file` entry and does not write the file. A run
+with `format="json"` returns no map.
+
+```julia
+result = KclLib.run_files("main.k"; sourcemap_output="main.k.map")
+write("main.k.map", sourcemap(result))
+```
+
+### Validation
+
+`validate_code` checks data against a schema in memory, and `validate_file` does
+so for files. The runtime reads the schema file itself, so its relative imports
+and the other files of its `kcl.mod` package resolve.
+
+```julia
+schema = "schema App:\n    replicas: int\n"
+validate_code("{\"replicas\": 2}", schema)                  # true
+validate_code("replicas: two", schema; format="yaml")       # false
+validate_file("app.yaml", "schemas/app.k"; schema="App")
+```
+
+| Keyword | Meaning |
+| --- | --- |
+| `schema` | The schema to check against. Default: the first one. |
+| `format` | `"json"` or `"yaml"`. Default: `"json"` for `validate_code`; `validate_file` goes by the extension of the data file. |
+| `attribute_name` | The name of the attribute the runtime assigns the data to in the program it generates. A name the schema code already defines fails. |
+| `external_pkgs` | The packages the schema imports, as `"name=path"` strings or `ExternalPkg`s. |
+
+Both return a `Bool`. `validate_code(ValidateCodeArgs(...))`
+[below](#validate_code) returns the runtime's message too.
+
 ## Error Semantics
 
 The native dispatcher prefixes every error reply with `ERROR:`; the binding
@@ -536,13 +651,17 @@ as the native dispatcher routes by RPC name string.)
 ### Layout
 
 - `src/KclLib.jl` — the whole binding: `LibKcl` FFI module (dlopen + `ccall`),
-  `call` escape hatch, the 26 typed wrappers and `list_method`.
+  `call` escape hatch, the 26 typed wrappers and `list_method`, and the
+  high-level API.
+- `src/documents.jl` — the documents of a run: splits the YAML output and pairs
+  each document with its JSON value.
 - `src/plugin.jl` — the plugin registry and the `@cfunction` agent, included
   from inside `LibKcl`.
 - `src/ast.jl` — the typed AST: `Pos` / `Node{T}` plus the `AstType`, `KclExpr`,
   `KclStmt` and DTO hierarchies, decoded with the binding's own JSON reader.
 - `src/pb/` — generated protobuf structs (vendored).
-- `test/runtests.jl` — end-to-end tests covering all 26 RPCs and the AST.
+- `test/runtests.jl` — end-to-end tests covering all 26 RPCs, the high-level API
+  and the AST.
 - `test/ast_alignment.jl` — the AST wire contract, asserted against the shared
   golden capture at `../testdata/ast/alignment.json`: every tag in the tree
   resolves to a declared variant, `Comment` reads `text` off the struct under
