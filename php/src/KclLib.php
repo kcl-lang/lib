@@ -105,7 +105,7 @@ final class KclLib
     /** @var array<int, CData> buffers handed to the native side, keyed to stay referenced */
     private array $keepAlive = [];
 
-    /** @var array<int, array{int, Closure}> service handle + its trampoline, by agent id */
+    /** @var list<array{int, Closure, callable}> service handle, its trampoline and its agent */
     private array $services = [];
 
     private function __construct(FFI $ffi)
@@ -250,8 +250,9 @@ final class KclLib
      * plugin callback the native side invokes whenever executed KCL code
      * calls `kcl_plugin.<module>.<method>` (docs/abi.md §7). The agent
      * receives the method name and the JSON-encoded arguments and returns
-     * the JSON-encoded result. One handle is created per agent callable and
-     * released with the instance.
+     * the JSON-encoded result. An exception it throws, or a result that is
+     * not JSON or too large, fails the program. One handle is created per
+     * agent callable and released with the instance.
      */
     public function callWithPluginAgent(string $rpc, string $request, callable $agent): string
     {
@@ -291,9 +292,10 @@ final class KclLib
      */
     private function serviceFor(callable $agent): int
     {
-        $id = is_object($agent) ? spl_object_id($agent) : 0;
-        if (isset($this->services[$id])) {
-            return $this->services[$id][0];
+        foreach ($this->services as [$service, , $bound]) {
+            if ($bound === $agent) {
+                return $service;
+            }
         }
 
         if (count($this->services) > 0) {
@@ -312,7 +314,7 @@ final class KclLib
             throw new RuntimeException('kcl_service_new returned a null service handle');
         }
         $this->keepAlive[] = $replyBuf;
-        $this->services[$id] = [$service, $trampoline];
+        $this->services[] = [$service, $trampoline, $agent];
 
         return $service;
     }
@@ -321,31 +323,60 @@ final class KclLib
      * Adapts a PHP callable to the C `plugin_agent_fn` shape. The native
      * side expects `const char *` back, so the JSON result is copied into a
      * C buffer whose pointer outlives the callback; the FFI trampoline is
-     * not allowed to throw, so an agent exception becomes a JSON error
-     * object the KCL runtime surfaces as a normal plugin failure.
+     * not allowed to throw, so every failure is reported to the runtime as a
+     * `__kcl_PanicInfo__` object, which fails the KCL program.
      */
     private function wrapPluginAgent(callable $agent, CData $replyBuf): Closure
     {
         return function (string $method, string $args, string $kwargs) use ($agent, $replyBuf): CData {
             try {
-                $json = (string) $agent($method, $args, $kwargs);
+                $json = self::checkedReply($method, (string) $agent($method, $args, $kwargs));
             } catch (Throwable $e) {
-                $json = (string) json_encode(['error' => $e->getMessage()]);
+                $json = self::panicInfo($e->getMessage() !== '' ? $e->getMessage() : $e::class);
             }
 
             $length = strlen($json);
-            if ($length >= self::PLUGIN_REPLY_CAPACITY) {
-                $json = (string) json_encode([
-                    'error' => 'plugin result exceeds ' . self::PLUGIN_REPLY_CAPACITY . ' bytes',
-                ]);
-                $length = strlen($json);
-            }
-
             FFI::memcpy($replyBuf, $json, $length);
             $replyBuf[$length] = "\0";
 
             return $this->ffi->cast('const char *', FFI::addr($replyBuf));
         };
+    }
+
+    /**
+     * Returns the agent's reply, or throws when the runtime cannot use it.
+     * The runtime itself skips a reply that is not JSON without an error,
+     * and leaves the assigned variable out of the output.
+     */
+    private static function checkedReply(string $method, string $reply): string
+    {
+        if (strlen($reply) >= self::PLUGIN_REPLY_CAPACITY) {
+            throw new RuntimeException(
+                "the plugin result of {$method} exceeds " . (self::PLUGIN_REPLY_CAPACITY - 1) . ' bytes'
+            );
+        }
+        // As arrays: an object cannot hold every JSON key, e.g. "\u0000a".
+        json_decode($reply, true);
+        if (json_last_error() !== JSON_ERROR_NONE) {
+            throw new RuntimeException("the plugin result of {$method} is not JSON: " . json_last_error_msg());
+        }
+
+        return $reply;
+    }
+
+    /**
+     * The reply that the runtime turns into an evaluation error, as the
+     * other bindings send it (e.g. go/plugin/error.go).
+     */
+    private static function panicInfo(string $message): string
+    {
+        // A byte takes up to 6 in JSON, so this always fits the reply buffer.
+        $message = substr($message, 0, 8192);
+
+        return (string) json_encode(
+            ['__kcl_PanicInfo__' => $message],
+            JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE,
+        );
     }
 
     /**
