@@ -11,7 +11,7 @@ license = "Apache-2.0"
 
 [dependencies]
 anyhow = "1"
-kcl-api = { git = "https://github.com/kcl-lang/kcl", version = "0.13.3", tag = "v0.13.3" }
+kcl-api = { git = "https://github.com/kcl-lang/kcl", version = "0.13.3", tag = "v0.13.4" }
 kcl-evaluator = { git = "https://github.com/kcl-lang/kcl", version = "0.13.3", tag = "v0.13.3" }
 kcl-loader = { git = "https://github.com/kcl-lang/kcl", version = "0.13.3", tag = "v0.13.3" }
 kcl-parser = { git = "https://github.com/kcl-lang/kcl", version = "0.13.3", tag = "v0.13.3" }
