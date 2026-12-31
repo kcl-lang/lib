@@ -148,6 +148,18 @@ export MACOSX_DEPLOYMENT_TARGET='10.13'
 make
 ```
 
+`make` compiles the Rust crate and copies `libkcl_lib_c.a` into
+`Sources/CKclLib/lib/`. That archive is gitignored: GitHub rejects files
+over 100 MB, and the static library is larger than that. Tagged releases
+publish the macOS archives as GitHub Release assets
+(`libkcl_lib_c-darwin-arm64.a`, `libkcl_lib_c-darwin-x86_64.a`, and
+`libkcl_lib_c-darwin-universal.a`). On a macOS checkout of a release that
+published those assets:
+
+```shell
+make download VERSION=v0.13.5
+```
+
 **Test**
 
 ```shell

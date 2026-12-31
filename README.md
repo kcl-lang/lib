@@ -340,6 +340,11 @@ See [`dart/README.md`](dart/README.md) for full API reference and
 
 ### Swift
 
+The Swift package lives in [`swift/`](swift/). Local builds compile the Rust
+crate (`cd swift && make`). Release tags publish the macOS static libraries as
+GitHub Release assets rather than committing them into git; see
+[`swift/README.md`](swift/README.md).
+
 ```swift
 import KclLib
 

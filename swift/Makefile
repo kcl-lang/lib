@@ -18,6 +18,12 @@ cargo:
 	mkdir -p $(LIB_DIR)
 	cp ./target/release/libkcl_lib_c.a $(LIB_DIR)
 
+# Fetch the matching GitHub Release asset instead of compiling the Rust
+# crate. Requires an exact release tag checkout, or VERSION=vX.Y.Z.
+.PHONY: download
+download:
+	../hack/download-swift-lib.sh $(if $(VERSION),--version $(VERSION),)
+
 .PHONY: test
 test: cargo
 	swift test
