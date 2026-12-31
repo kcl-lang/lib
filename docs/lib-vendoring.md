@@ -144,12 +144,19 @@ come from.
 
 ## Why a branch and not a force-moved tag
 
-An earlier draft of this workflow followed `swift-release.yaml` and force-updated
-the tag after the fact. That does not work here: `wasm-test.yaml` publishes
-`@kcl-lib/wasm` to npm on a tag push, and `kcl.wasm` is in that package's
-`files` array. A workflow that rewrites the tag *after* the push races the npm
-publish, and the failure is silent — npm publishes successfully with no runtime
-inside it. On a release branch the binaries are already committed before the tag
-exists, so there is no ordering to get wrong.
+An earlier draft of this workflow force-updated the tag after the fact, the
+same approach `swift-release.yaml` used to take. That does not work here:
+`wasm-test.yaml` publishes `@kcl-lib/wasm` to npm on a tag push, and
+`kcl.wasm` is in that package's `files` array. A workflow that rewrites the
+tag *after* the push races the npm publish, and the failure is silent — npm
+publishes successfully with no runtime inside it. On a release branch the
+binaries are already committed before the tag exists, so there is no ordering
+to get wrong.
+
+The Swift static library is a separate case. `libkcl_lib_c.a` is ~80 MB per
+macOS architecture and ~167 MB as a universal archive, so it cannot be
+committed to git at all (GitHub rejects blobs over 100 MB). `swift-release.yaml`
+publishes those archives as GitHub Release assets and leaves the tag where it
+was cut. Fetch a published archive with `hack/download-swift-lib.sh`.
 
 [kcl]: https://github.com/kcl-lang/kcl
