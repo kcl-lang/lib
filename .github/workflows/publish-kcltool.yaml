@@ -98,11 +98,35 @@ jobs:
         shell: bash
         run: |
           mkdir -p cli-bin
+          archive="cli-dl/${{ matrix.archive }}"
           case "${{ matrix.archive-format }}" in
-            targz) tar -xzf "cli-dl/${{ matrix.archive }}" -C cli-bin ;;
-            zip)   unzip -q  "cli-dl/${{ matrix.archive }}" -d cli-bin ;;
+            targz) tar -xzf "${archive}" -C cli-bin ;;
+            zip)
+              # Git Bash on windows-latest used to ship unzip.exe. Git for
+              # Windows 2.56.1.windows.2 dropped it (runner image
+              # 20261207.335.1), so `unzip` fails with exit 127. Prefer unzip
+              # when it is present, then Windows bsdtar (System32 tar.exe can
+              # read zip; Git's GNU tar cannot), then Python's zipfile.
+              if command -v unzip >/dev/null 2>&1; then
+                unzip -q "${archive}" -d cli-bin
+              elif [[ -f /c/Windows/System32/tar.exe ]]; then
+                /c/Windows/System32/tar.exe -xf "${archive}" -C cli-bin
+              elif tar --version 2>/dev/null | grep -qi 'bsdtar\|libarchive'; then
+                tar -xf "${archive}" -C cli-bin
+              elif command -v python3 >/dev/null 2>&1; then
+                python3 -c 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
+                  "${archive}" cli-bin
+              elif command -v python >/dev/null 2>&1; then
+                python -c 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
+                  "${archive}" cli-bin
+              else
+                echo "::error::no zip extractor found (unzip, bsdtar, or python)"
+                exit 1
+              fi
+              ;;
           esac
           ls -la cli-bin/
+          test -f "cli-bin/${{ matrix.bin-name }}"
 
       - name: Check out matching kcl-lang/lib for libkcl binary
         uses: actions/checkout@v7
